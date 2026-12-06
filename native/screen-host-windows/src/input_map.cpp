@@ -180,6 +180,27 @@ std::vector<std::string> TextCharacters(std::string_view utf8) {
   return out;
 }
 
+// Red stub: the old behaviour (every unit as Unicode, down and up together).
+std::vector<std::vector<TypedKey>> CharacterKeys(std::string_view character, const LayoutLookup& layout,
+                                                 const HeldModifiers& held) {
+  (void)layout;
+  (void)held;
+  std::vector<std::vector<TypedKey>> out;
+  for (const TextPiece& piece : SplitText(character)) {
+    if (piece.isReturn) {
+      out.push_back({TypedKey{TypedKey::kScan, 0x1C, 0, false, true}, TypedKey{TypedKey::kScan, 0x1C, 0, false, false}});
+      continue;
+    }
+    std::vector<TypedKey> batch;
+    for (char16_t u : piece.units) {
+      batch.push_back(TypedKey{TypedKey::kUnicode, u, 0, false, true});
+      batch.push_back(TypedKey{TypedKey::kUnicode, u, 0, false, false});
+    }
+    out.push_back(batch);
+  }
+  return out;
+}
+
 AbsolutePoint PointerToAbsolute(int x, int y, int videoW, int videoH, const DisplayGeometry& g) {
   const auto scale = [](int v, int videoSize, int displaySize) {
     v = std::clamp(v, 0, std::max(0, videoSize - 1));

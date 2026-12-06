@@ -121,24 +121,6 @@ TEST(InjectorText) {
   }
 }
 
-TEST(InjectorTextWaitsUntilTheProbeSeesEachKeyRead) {
-  Capture c;
-  bool down = false;
-  shs::InputInjector in(c.sink(), [&]() -> std::optional<bool> { return down; });
-  in.Text("ab");
-  CHECK(c.events.size() == 1 && c.events[0].ki.wScan == u'a' && c.events[0].ki.dwFlags == KEYEVENTF_UNICODE);
-  CHECK(!in.TextDone());
-  down = true;  // the app read a down
-  CHECK(!in.TextDone());
-  CHECK(c.events.size() == 2 && (c.events[1].ki.dwFlags & KEYEVENTF_KEYUP));
-  down = false;  // ... and a up
-  CHECK(!in.TextDone());
-  CHECK(c.events.size() == 3 && c.events[2].ki.wScan == u'b');
-  in.ReleaseAll();  // the owed up goes, the rest is dropped
-  CHECK(c.events.size() == 4 && c.events[3].ki.wScan == u'b' && (c.events[3].ki.dwFlags & KEYEVENTF_KEYUP));
-  CHECK(in.TextDone());
-}
-
 TEST(InjectorReportsRefusal) {
   Capture c;
   c.accept = 0;

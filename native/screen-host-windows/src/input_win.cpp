@@ -1,7 +1,6 @@
 #include "screen_host/input_win.h"
 
 #include <algorithm>
-#include <chrono>
 #include <vector>
 
 #include "screen_host/session.h"
@@ -40,31 +39,11 @@ constexpr struct {
 }  // namespace
 
 InputInjector::InputInjector()
-    : InputInjector(
-          [](std::vector<INPUT>& events) {
-            return SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT));
-          },
-          ForegroundPacketDown) {}
-
-InputInjector::InputInjector(Sink sink, Probe probe)
-    : sink_(std::move(sink)),
-      probe_(std::move(probe)),
-      typist_(Typist::Ports{
-          [this](char16_t unit, bool down) {
-            std::vector<INPUT> events{Unicode(unit, down)};
-            Send(events);
-          },
-          [this] {
-            std::vector<INPUT> events{ScanInput(0x1C, false, true), ScanInput(0x1C, false, false)};
-            Send(events);
-          },
-          [this]() -> std::optional<bool> { return probe_ ? probe_() : std::nullopt; },
-          [] {
-            return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                            std::chrono::steady_clock::now().time_since_epoch())
-                                            .count());
-          },
+    : InputInjector([](std::vector<INPUT>& events) {
+        return SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT));
       }) {}
+
+InputInjector::InputInjector(Sink sink) : sink_(std::move(sink)) {}
 
 void InputInjector::SetGeometry(const DisplayGeometry& display, int videoW, int videoH) {
   display_ = display;
@@ -124,12 +103,25 @@ void InputInjector::Key(uint32_t keysym, bool down) {
   Send(events);
 }
 
-void InputInjector::Text(const std::string& utf8) { typist_.Type(utf8); }
-
-bool InputInjector::TextDone() { return typist_.Done(); }
+void InputInjector::Text(const std::string& utf8) {
+  for (const TextPiece& piece : SplitText(utf8)) {
+    std::vector<INPUT> events;
+    if (piece.isReturn) {
+      events.push_back(ScanInput(0x1C, false, true));
+      events.push_back(ScanInput(0x1C, false, false));
+    } else {
+      // Each unit down then up; a surrogate pair's units go in order, which
+      // is how SendInput carries characters outside the BMP.
+      for (char16_t u : piece.units) {
+        events.push_back(Unicode(u, true));
+        events.push_back(Unicode(u, false));
+      }
+    }
+    Send(events);
+  }
+}
 
 void InputInjector::ReleaseAll() {
-  typist_.Release();
   std::vector<INPUT> events;
   for (const auto& b : kButtons) {
     if (buttons_ & b.bit) events.push_back(Mouse(b.up));
@@ -155,21 +147,6 @@ uint32_t TokenIntegrity(HANDLE token) {
 }
 
 }  // namespace
-
-std::optional<bool> ForegroundPacketDown() {
-  HWND fg = GetForegroundWindow();
-  if (!fg) return std::nullopt;
-  const DWORD target = GetWindowThreadProcessId(fg, nullptr);
-  const DWORD own = GetCurrentThreadId();
-  if (!target) return std::nullopt;
-  if (target == own) return (GetKeyState(VK_PACKET) & 0x8000) != 0;
-  // Attached, the two threads share one key state: GetKeyState then answers
-  // for what the foreground thread has read from its queue.
-  if (!AttachThreadInput(own, target, TRUE)) return std::nullopt;
-  const bool down = (GetKeyState(VK_PACKET) & 0x8000) != 0;
-  AttachThreadInput(own, target, FALSE);
-  return down;
-}
 
 bool ForegroundBlocksInjection() {
   static const uint32_t own = [] {

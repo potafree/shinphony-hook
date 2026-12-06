@@ -2,6 +2,7 @@
 #include <vector>
 
 #include "check.h"
+#include "late_reader.h"
 #include "screen_host/input_map.h"
 
 namespace {
@@ -90,6 +91,67 @@ TEST(InputTextCharacters) {
          std::vector<std::string>{"h", "\xC3\xA9", "\xF0\x9F\x91\x8B", "\r\n", "x", "\n", "\r"}));
   CHECK(shs::TextCharacters("").empty());
   CHECK(shs::TextCharacters("hello from my phone").size() == 19);
+}
+
+using shs::TypedKey;
+using Batches = std::vector<std::vector<TypedKey>>;
+TypedKey V(uint16_t vk, uint16_t scan, bool down) { return {TypedKey::kVk, vk, scan, false, down}; }
+TypedKey S(uint16_t scan, bool down) { return {TypedKey::kScan, scan, 0, false, down}; }
+TypedKey U(char16_t unit, bool down) { return {TypedKey::kUnicode, unit, 0, false, down}; }
+const shs::LayoutLookup kUs = shs_test::UsLayout;
+
+TEST(TextKeysUseTheLayoutKeyForWhatItCanType) {
+  shs::HeldModifiers none;
+  CHECK((shs::CharacterKeys("a", kUs, none) == Batches{{V('A', 0x1E, true), V('A', 0x1E, false)}}));
+  CHECK((shs::CharacterKeys(" ", kUs, none) == Batches{{V(0x20, 0x39, true), V(0x20, 0x39, false)}}));
+  // Shift pressed and released around the key, in the same SendInput.
+  CHECK((shs::CharacterKeys("T", kUs, none) ==
+         Batches{{S(0x2A, true), V('T', 0x14, true), V('T', 0x14, false), S(0x2A, false)}}));
+  CHECK((shs::CharacterKeys("?", kUs, none) ==
+         Batches{{S(0x2A, true), V(0xBF, 0x35, true), V(0xBF, 0x35, false), S(0x2A, false)}}));
+  CHECK((shs::CharacterKeys("\n", kUs, none) == Batches{{S(0x1C, true), S(0x1C, false)}}));
+  CHECK((shs::CharacterKeys("\r\n", kUs, none) == Batches{{S(0x1C, true), S(0x1C, false)}}));
+}
+
+TEST(TextKeysUseUnicodeForWhatTheLayoutCannotType) {
+  shs::HeldModifiers none;
+  // Each down and each up in its own SendInput.
+  CHECK((shs::CharacterKeys("\xE4\xB8\xAD", kUs, none) == Batches{{U(0x4E2D, true)}, {U(0x4E2D, false)}}));  // 中
+  CHECK((shs::CharacterKeys("\xF0\x9F\x91\x8B", kUs, none) ==  // U+1F44B, a surrogate pair
+         Batches{{U(0xD83D, true)}, {U(0xD83D, false)}, {U(0xDC4B, true)}, {U(0xDC4B, false)}}));
+  CHECK((shs::CharacterKeys("\xC3\xA9", kUs, none) == Batches{{U(0xE9, true)}, {U(0xE9, false)}}));  // é: no US key
+  CHECK((shs::CharacterKeys("\t", kUs, none) == Batches{{U(u'\t', true)}, {U(u'\t', false)}}));
+  CHECK((shs::CharacterKeys("a", shs::LayoutLookup{}, none) == Batches{{U(u'a', true)}, {U(u'a', false)}}));
+}
+
+TEST(TextKeysKeepAHeldShift) {
+  shs::HeldModifiers left;
+  left.leftShift = true;
+  // A key without Shift: the held Shift goes up around it and down again.
+  CHECK((shs::CharacterKeys("t", kUs, left) ==
+         Batches{{S(0x2A, false), V('T', 0x14, true), V('T', 0x14, false), S(0x2A, true)}}));
+  // A key with Shift: the held Shift serves; nothing pressed or released.
+  CHECK((shs::CharacterKeys("T", kUs, left) == Batches{{V('T', 0x14, true), V('T', 0x14, false)}}));
+  shs::HeldModifiers both;
+  both.leftShift = both.rightShift = true;
+  CHECK((shs::CharacterKeys("1", kUs, both) ==
+         Batches{{S(0x2A, false), S(0x36, false), V('1', 0x02, true), V('1', 0x02, false), S(0x2A, true),
+                  S(0x36, true)}}));
+  // Ctrl, Alt or Windows held: a real key would be a shortcut, so Unicode.
+  shs::HeldModifiers ctrl;
+  ctrl.other = true;
+  CHECK((shs::CharacterKeys("a", kUs, ctrl) == Batches{{U(u'a', true)}, {U(u'a', false)}}));
+}
+
+TEST(TextKeysWithCapsLock) {
+  shs::HeldModifiers caps;
+  caps.capsLock = true;
+  // Caps Lock flips Shift for A-Z ...
+  CHECK((shs::CharacterKeys("a", kUs, caps) ==
+         Batches{{S(0x2A, true), V('A', 0x1E, true), V('A', 0x1E, false), S(0x2A, false)}}));
+  CHECK((shs::CharacterKeys("A", kUs, caps) == Batches{{V('A', 0x1E, true), V('A', 0x1E, false)}}));
+  // ... and what it does to other keys depends on the layout: Unicode.
+  CHECK((shs::CharacterKeys("1", kUs, caps) == Batches{{U(u'1', true)}, {U(u'1', false)}}));
 }
 
 TEST(InputPointerToAbsolute) {

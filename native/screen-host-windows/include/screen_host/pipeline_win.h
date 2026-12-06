@@ -107,7 +107,6 @@ class WinInputSink : public InputSink {
     ++GlobalPipelineCounters().inputCalls;
     injector_.Text(utf8);
   }
-  bool TextDone() override { return injector_.TextDone(); }
   void Clipboard(const std::string& utf8) override { SetClipboardText(utf8); }
   void ReleaseAll() override { injector_.ReleaseAll(); }
 
