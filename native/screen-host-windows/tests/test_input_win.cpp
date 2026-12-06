@@ -121,6 +121,41 @@ TEST(InjectorText) {
   }
 }
 
+TEST(InjectorTextTypesLayoutKeysAndKeepsAHeldShift) {
+  Capture c;
+  shs::InputInjector::TextKeyboard us;
+  us.layout = [](uint32_t cp) -> std::optional<shs::LayoutKey> {
+    if (cp == 't') return shs::LayoutKey{'T', 0x14, false};
+    if (cp == 'T') return shs::LayoutKey{'T', 0x14, true};
+    return std::nullopt;
+  };
+  shs::InputInjector in(c.sink(), [&] { return us; });
+  in.Text("T");  // Shift around T, one SendInput
+  CHECK(c.events.size() == 4);
+  if (c.events.size() == 4) {
+    CHECK(c.events[0].ki.dwFlags == KEYEVENTF_SCANCODE && c.events[0].ki.wScan == 0x2A);
+    CHECK(c.events[1].ki.wVk == 'T' && c.events[1].ki.wScan == 0x14 && c.events[1].ki.dwFlags == 0);
+    CHECK(c.events[2].ki.wVk == 'T' && c.events[2].ki.dwFlags == KEYEVENTF_KEYUP);
+    CHECK(c.events[3].ki.wScan == 0x2A && (c.events[3].ki.dwFlags & KEYEVENTF_KEYUP));
+  }
+  c.events.clear();
+  in.Key(0xffe1, true);  // the client holds Shift_L
+  c.events.clear();
+  in.Text("t");  // Shift up around t and down again
+  CHECK(c.events.size() == 4);
+  if (c.events.size() == 4) {
+    CHECK(c.events[0].ki.wScan == 0x2A && (c.events[0].ki.dwFlags & KEYEVENTF_KEYUP));
+    CHECK(c.events[1].ki.wVk == 'T' && c.events[1].ki.dwFlags == 0);
+    CHECK(c.events[3].ki.wScan == 0x2A && c.events[3].ki.dwFlags == KEYEVENTF_SCANCODE);
+  }
+  c.events.clear();
+  in.Text("\xE4\xB8\xAD");  // the layout cannot type it: Unicode
+  CHECK(c.events.size() == 2 && c.events[0].ki.dwFlags == KEYEVENTF_UNICODE && c.events[0].ki.wScan == 0x4E2D);
+  c.events.clear();
+  in.ReleaseAll();  // the held Shift still goes up
+  CHECK(c.events.size() == 1 && c.events[0].ki.wScan == 0x2A && (c.events[0].ki.dwFlags & KEYEVENTF_KEYUP));
+}
+
 TEST(InjectorReportsRefusal) {
   Capture c;
   c.accept = 0;

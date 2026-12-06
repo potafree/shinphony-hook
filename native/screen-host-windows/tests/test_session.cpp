@@ -1,8 +1,12 @@
 #include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "late_reader.h"
 #include "screen_host/session.h"
 
 namespace {
@@ -52,7 +56,12 @@ struct FakeInput : shs::InputSink {
     calls.push_back("scroll " + std::to_string(dx) + "," + std::to_string(dy));
   }
   void Key(uint32_t k, bool d) override { calls.push_back("key " + std::to_string(k) + (d ? " down" : " up")); }
-  void Text(const std::string& t) override { calls.push_back("text " + t); }
+  // When set, Text also types through it (as the Windows injector does).
+  std::function<void(const std::string&)> type;
+  void Text(const std::string& t) override {
+    calls.push_back("text " + t);
+    if (type) type(t);
+  }
   void Clipboard(const std::string& t) override { calls.push_back("clipboard " + t); }
   void ReleaseAll() override { calls.push_back("release"); }
 };
@@ -288,6 +297,107 @@ TEST(SessionPendingTextIsCapped) {
   r.session.OnMessage(p::Text{std::string(cap + 50, 'x')}, 1'000);
   for (size_t i = 0; i < cap + 100; ++i) r.session.PumpInput(1'000 + static_cast<int64_t>(i + 1) * shs::Session::kTextGapMicros);
   CHECK(Typed(r.input.calls).size() == cap);
+}
+
+// Session -> CharacterKeys -> a late reader. The strand pumps when input is
+// due (1 ms steps); the app reads when readsAt says so, and once at the end.
+std::u16string TypeInto(shs_test::LateReader& app, const std::string& text, const shs::LayoutLookup& layout,
+                        const std::function<bool(int64_t)>& readsAt, int64_t* tookMicros = nullptr) {
+  Rig r;
+  r.input.type = [&](const std::string& c) {
+    for (const auto& batch : shs::CharacterKeys(c, layout, shs::HeldModifiers{})) app.Send(batch);
+  };
+  r.session.Begin(Hello(), shs::DesktopState::kActive, 0);
+  constexpr int64_t t0 = 1'000'000;
+  r.session.OnMessage(p::Text{text}, t0);
+  int64_t t = t0;
+  for (; t <= t0 + 10'000'000; t += 1'000) {
+    if (readsAt(t - t0)) app.Read();
+    const int64_t due = r.session.InputDueMicros();
+    if (due < 0) break;
+    if (due <= t) r.session.PumpInput(t);
+  }
+  if (tookMicros) *tookMicros = t - t0;
+  app.Read();
+  return app.typed;
+}
+
+TEST(SessionLateReaderGetsTheFieldResultFromUnicodeEvents) {
+  // Tier B 2026-12-06: " tierb ok" from the phone arrived in Notepad as
+  // " bbbbb kk". As Unicode events 8 ms apart, an app that reads at 4, 44,
+  // 50 and 84 ms gets exactly that: every packet it had not read yet reads
+  // as the newest one.
+  shs_test::LateReader app;
+  const std::set<int64_t> reads{4'000, 44'000, 50'000, 84'000};
+  CHECK(TypeInto(app, " tierb ok", shs_test::NoLayout, [&](int64_t t) { return reads.count(t) > 0; }) ==
+        u" bbbbb kk");
+}
+
+TEST(SessionLateReaderGetsTheTextExactlyFromLayoutKeys) {
+  // The same app and the same reads: real key events type their own keys.
+  shs_test::LateReader app;
+  const std::set<int64_t> reads{4'000, 44'000, 50'000, 84'000};
+  CHECK(TypeInto(app, " tierb ok", shs_test::UsLayout, [&](int64_t t) { return reads.count(t) > 0; }) ==
+        u" tierb ok");
+  shs_test::LateReader late;  // reads once, after everything; Shift included
+  CHECK(TypeInto(late, "Hello, World! (OK?) ~_~", shs_test::UsLayout, [](int64_t) { return false; }) ==
+        u"Hello, World! (OK?) ~_~");
+}
+
+TEST(SessionLateReaderStillMisreadsUnicodeEventsItFallsBehindOn) {
+  // Known limit of the Unicode path (emoji, other scripts): an app that
+  // reads late still takes unread packets as the newest one. A surrogate
+  // pair's four events go at once, so its high unit reads as the low one.
+  // The layout path is not affected.
+  shs_test::LateReader app;
+  const std::u16string misread{u'a', char16_t(0xDC4B), char16_t(0xDC4B)};
+  CHECK(TypeInto(app, "a\xF0\x9F\x91\x8B", shs_test::UsLayout, [](int64_t) { return false; }) == misread);
+}
+
+TEST(SessionTypes200CharactersAsExactKeyEvents) {
+  // 200 characters with spaces, punctuation and an emoji on a US layout:
+  // ASCII as its key (Shift around it where needed), the emoji as Unicode,
+  // one unit event per SendInput.
+  std::string text;
+  const std::string chunk = "Hi, it's 3:45 -- ok? (yes!) \xF0\x9F\x91\x8B; \"q\" #1 & 2/3 ";
+  while (shs::TextCharacters(text + chunk).size() <= 200) text += chunk;
+  for (char c = 'a'; shs::TextCharacters(text).size() < 200; c = c == 'z' ? 'a' : c + 1) text += c;
+  CHECK(shs::TextCharacters(text).size() == 200);
+
+  using shs::TypedKey;
+  std::vector<std::vector<TypedKey>> expected;
+  std::u16string expectedText;
+  for (const std::string& c : shs::TextCharacters(text)) {
+    if (c == "\xF0\x9F\x91\x8B") {
+      for (char16_t u : {char16_t(0xD83D), char16_t(0xDC4B)}) {
+        expected.push_back({TypedKey{TypedKey::kUnicode, u, 0, false, true}});
+        expected.push_back({TypedKey{TypedKey::kUnicode, u, 0, false, false}});
+      }
+      expectedText += u"\U0001F44B";
+      continue;
+    }
+    CHECK(c.size() == 1);
+    for (const shs_test::UsKey& k : shs_test::UsKeys()) {
+      if (k.ch != c[0]) continue;
+      std::vector<TypedKey> b;
+      if (k.shift) b.push_back(TypedKey{TypedKey::kScan, 0x2A, 0, false, true});
+      b.push_back(TypedKey{TypedKey::kVk, k.vk, k.scan, false, true});
+      b.push_back(TypedKey{TypedKey::kVk, k.vk, k.scan, false, false});
+      if (k.shift) b.push_back(TypedKey{TypedKey::kScan, 0x2A, 0, false, false});
+      expected.push_back(b);
+    }
+    expectedText += static_cast<char16_t>(c[0]);
+  }
+  CHECK(expectedText.find(u"\U0001F44B") != std::u16string::npos && expectedText.find(u' ') != std::u16string::npos);
+  shs_test::LateReader app;
+  app.keepsUp = true;  // an app that keeps up
+  int64_t took = 0;
+  const std::u16string typed = TypeInto(app, text, shs_test::UsLayout, [](int64_t) { return false; }, &took);
+  CHECK(app.sends == expected);
+  CHECK(typed == expectedText);
+  std::printf("  200 characters: %zu SendInput calls, typed in %lld ms\n", app.sends.size(),
+              static_cast<long long>(took / 1'000));
+  CHECK(took <= 200 * shs::Session::kTextGapMicros);
 }
 
 TEST(SessionDesktopStateStopsVideoAndResumesWithKeyframe) {

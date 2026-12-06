@@ -16,9 +16,16 @@ class InputInjector {
  public:
   // Returns how many events were inserted (SendInput's contract).
   using Sink = std::function<UINT(std::vector<INPUT>&)>;
+  // The keyboard text is typed with, read once per Text (CharacterKeys).
+  struct TextKeyboard {
+    LayoutLookup layout;  // empty: everything as Unicode
+    bool capsLock = false;
+  };
+  using KeyboardSource = std::function<TextKeyboard()>;
 
   InputInjector();
-  explicit InputInjector(Sink sink);
+  // Without a keyboard source, text goes as Unicode.
+  explicit InputInjector(Sink sink, KeyboardSource keyboard = {});
 
   // The captured display and the video size the client's coordinates use.
   void SetGeometry(const DisplayGeometry& display, int videoW, int videoH);
@@ -40,6 +47,7 @@ class InputInjector {
   static INPUT ScanInput(uint16_t scan, bool extended, bool down);
 
   Sink sink_;
+  KeyboardSource keyboard_;
   DisplayGeometry display_{};
   int videoW_ = 0, videoH_ = 0;
   uint8_t buttons_ = 0;
@@ -51,6 +59,11 @@ class InputInjector {
 // foreground window belongs to a process at a higher integrity level, such
 // as an administrator's.
 bool ForegroundBlocksInjection();
+
+// The foreground window's keyboard layout (VkKeyScanExW / MapVirtualKeyExW)
+// and Caps Lock. No layout when an IME there is open in its native mode (its
+// keys would go into a composition) or cannot be asked.
+InputInjector::TextKeyboard ForegroundKeyboard();
 
 // Sets the clipboard to UTF-8 text as CF_UNICODETEXT.
 bool SetClipboardText(const std::string& utf8);

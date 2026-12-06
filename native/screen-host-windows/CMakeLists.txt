@@ -51,7 +51,7 @@ if(WIN32)
     src/host_win.cpp
   )
   target_include_directories(screen_host_win PUBLIC include)
-  target_link_libraries(screen_host_win PUBLIC screen_host_core d3d11 dxgi mfplat mfuuid strmiids ole32 advapi32 user32 ws2_32 windowscodecs wtsapi32 bcrypt)
+  target_link_libraries(screen_host_win PUBLIC screen_host_core d3d11 dxgi mfplat mfuuid strmiids ole32 advapi32 user32 imm32 ws2_32 windowscodecs wtsapi32 bcrypt)
 
   if(SCREEN_HOST_BUILD_TOOLS)
   # The bench runs as a GUI-subsystem program so a scheduled task in the

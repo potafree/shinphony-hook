@@ -180,6 +180,55 @@ std::vector<std::string> TextCharacters(std::string_view utf8) {
   return out;
 }
 
+std::vector<std::vector<TypedKey>> CharacterKeys(std::string_view character, const LayoutLookup& layout,
+                                                 const HeldModifiers& held) {
+  constexpr uint16_t kLeftShift = 0x2A, kRightShift = 0x36, kReturn = 0x1C;
+  const auto scan = [](uint16_t code, bool down) { return TypedKey{TypedKey::kScan, code, 0, false, down}; };
+  std::vector<std::vector<TypedKey>> out;
+  const std::vector<uint32_t> cps = CodePoints(character);
+  if (cps.empty()) return out;
+  if (cps[0] == '\r' || cps[0] == '\n') {
+    out.push_back({scan(kReturn, true), scan(kReturn, false)});
+    return out;
+  }
+  std::optional<LayoutKey> key;
+  if (cps.size() == 1 && cps[0] >= 0x20 && cps[0] != 0x7F && !held.other && layout) key = layout(cps[0]);
+  if (key && held.capsLock) {
+    if (key->vk >= 'A' && key->vk <= 'Z') {
+      key->shift = !key->shift;
+    } else {
+      key.reset();
+    }
+  }
+  if (!key) {
+    std::u16string units;
+    for (uint32_t cp : cps) AppendUtf16(cp, &units);
+    for (char16_t u : units) {
+      out.push_back({TypedKey{TypedKey::kUnicode, u, 0, false, true}});
+      out.push_back({TypedKey{TypedKey::kUnicode, u, 0, false, false}});
+    }
+    return out;
+  }
+  const bool heldShift = held.leftShift || held.rightShift;
+  std::vector<TypedKey> batch;
+  const auto shifts = [&](bool down) {
+    if (!heldShift) {
+      batch.push_back(scan(kLeftShift, down));
+      return;
+    }
+    if (held.leftShift) batch.push_back(scan(kLeftShift, down));
+    if (held.rightShift) batch.push_back(scan(kRightShift, down));
+  };
+  // Shift needed and not held: press it; held and not needed: release it.
+  const bool change = key->shift != heldShift;
+  if (change) shifts(key->shift);
+  batch.push_back(TypedKey{TypedKey::kVk, key->vk, key->scan, false, true});
+  batch.push_back(TypedKey{TypedKey::kVk, key->vk, key->scan, false, false});
+  if (change) shifts(!key->shift);
+  out.push_back(std::move(batch));
+  return out;
+}
+
 AbsolutePoint PointerToAbsolute(int x, int y, int videoW, int videoH, const DisplayGeometry& g) {
   const auto scale = [](int v, int videoSize, int displaySize) {
     v = std::clamp(v, 0, std::max(0, videoSize - 1));
