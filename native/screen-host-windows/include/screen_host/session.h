@@ -50,6 +50,9 @@ class InputSink {
   virtual void Scroll(int x, int y, int dx, int dy) = 0;
   virtual void Key(uint32_t keysym, bool down) = 0;
   virtual void Text(const std::string& utf8) = 0;
+  // Types on what Text started; true once the app in front has read it (see
+  // Typist). The session sends nothing else until then.
+  virtual bool TextDone() { return true; }
   virtual void Clipboard(const std::string& utf8) = 0;
   virtual void ReleaseAll() = 0;
 };

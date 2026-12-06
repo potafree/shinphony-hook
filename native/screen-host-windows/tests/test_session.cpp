@@ -1,9 +1,15 @@
 #include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "late_reader.h"
+#include "screen_host/input_map.h"
 #include "screen_host/session.h"
+#include "screen_host/typist.h"
 
 namespace {
 
@@ -52,9 +58,18 @@ struct FakeInput : shs::InputSink {
     calls.push_back("scroll " + std::to_string(dx) + "," + std::to_string(dy));
   }
   void Key(uint32_t k, bool d) override { calls.push_back("key " + std::to_string(k) + (d ? " down" : " up")); }
-  void Text(const std::string& t) override { calls.push_back("text " + t); }
+  // When set, Text types through it (as the Windows injector does).
+  shs::Typist* typist = nullptr;
+  void Text(const std::string& t) override {
+    calls.push_back("text " + t);
+    if (typist) typist->Type(t);
+  }
+  bool TextDone() override { return !typist || typist->Done(); }
   void Clipboard(const std::string& t) override { calls.push_back("clipboard " + t); }
-  void ReleaseAll() override { calls.push_back("release"); }
+  void ReleaseAll() override {
+    calls.push_back("release");
+    if (typist) typist->Release();
+  }
 };
 
 struct Rig {
@@ -288,6 +303,124 @@ TEST(SessionPendingTextIsCapped) {
   r.session.OnMessage(p::Text{std::string(cap + 50, 'x')}, 1'000);
   for (size_t i = 0; i < cap + 100; ++i) r.session.PumpInput(1'000 + static_cast<int64_t>(i + 1) * shs::Session::kTextGapMicros);
   CHECK(Typed(r.input.calls).size() == cap);
+}
+
+// The strand: wakes when the session's input is due (1 ms steps); the app
+// reads its queue when readsAt says so. Returns when nothing waits.
+int64_t RunStrand(Rig& r, shs_test::LateReader& app, int64_t& clock, int64_t from, int64_t until,
+                  const std::function<bool(int64_t)>& readsAt) {
+  for (int64_t t = from; t <= until; t += 1'000) {
+    clock = t;
+    if (readsAt(t)) app.Read();
+    const int64_t due = r.session.InputDueMicros();
+    if (due >= 0 && due <= t) r.session.PumpInput(t);
+    if (r.session.InputDueMicros() < 0 && app.queue.empty()) return t;
+  }
+  return -1;
+}
+
+TEST(SessionLateReaderTypedAtAFixedGapGetsTheFieldResult) {
+  // Tier B 2026-12-06: " tierb ok" from the phone arrived in Notepad as
+  // " bbbbb kk". Without a probe the typist types each character at the
+  // session's 8 ms gap; an app that reads at 4, 44, 50 and 84 ms gets exactly
+  // the field result.
+  Rig r;
+  shs_test::LateReader app;
+  int64_t clock = 0;
+  shs::Typist typist(app.Ports(&clock, /*probe=*/false));
+  r.input.typist = &typist;
+  r.session.Begin(Hello(), shs::DesktopState::kActive, 0);
+  constexpr int64_t t0 = 1'000'000;
+  clock = t0;
+  r.session.OnMessage(p::Text{" tierb ok"}, t0);
+  const std::set<int64_t> reads{t0 + 4'000, t0 + 44'000, t0 + 50'000, t0 + 84'000};
+  RunStrand(r, app, clock, t0, t0 + 200'000, [&](int64_t t) { return reads.count(t) > 0; });
+  CHECK(app.typed == u" bbbbb kk");
+}
+
+TEST(SessionTextWaitsUntilTheAppReadEachKey) {
+  // The same app, reading only every 40 ms: each key waits until it was read.
+  Rig r;
+  shs_test::LateReader app;
+  int64_t clock = 0;
+  shs::Typist typist(app.Ports(&clock));
+  r.input.typist = &typist;
+  r.session.Begin(Hello(), shs::DesktopState::kActive, 0);
+  constexpr int64_t t0 = 1'000'000;
+  clock = t0;
+  r.session.OnMessage(p::Text{" tierb ok"}, t0);
+  r.session.OnMessage(p::Key{0xff0d, true}, t0 + 1);  // Return after the text
+  const int64_t end = RunStrand(r, app, clock, t0, t0 + 5'000'000, [&](int64_t t) { return (t - t0) % 40'000 == 4'000; });
+  CHECK(end > 0);
+  CHECK(app.typed == u" tierb ok");
+  CHECK(r.input.calls.back() == "key 65293 down");
+  CHECK(typist.timeouts() == 0);
+}
+
+TEST(SessionInputAfterTextWaitsUntilTheAppReadIt) {
+  Rig r;
+  shs_test::LateReader app;
+  int64_t clock = 0;
+  shs::Typist typist(app.Ports(&clock));
+  r.input.typist = &typist;
+  r.session.Begin(Hello(), shs::DesktopState::kActive, 0);
+  constexpr int64_t gap = shs::Session::kTextGapMicros;
+  clock = 1'000;
+  r.session.OnMessage(p::Text{"a"}, 1'000);
+  r.session.OnMessage(p::Key{0xff0d, true}, 1'001);
+  CHECK(r.session.InputDueMicros() >= 0);  // the strand keeps polling
+  clock = 1'000 + 3 * gap;
+  r.session.PumpInput(clock);
+  CHECK(r.input.calls.back() == "text a");  // not read yet
+  app.Read();
+  r.session.PumpInput(clock);  // a up
+  CHECK(r.input.calls.back() == "text a");
+  app.Read();
+  r.session.PumpInput(clock);
+  CHECK(r.input.calls.back() == "key 65293 down");
+  CHECK(r.session.InputDueMicros() == -1);
+}
+
+TEST(SessionTypes200CharactersEveryUnitInOrder) {
+  // 200 characters with spaces, punctuation and an emoji (a surrogate pair):
+  // every UTF-16 unit goes down then up, in order, nothing else in between.
+  std::string text;
+  const std::string chunk = "Hi, it's 3:45 -- ok? (yes!) \xF0\x9F\x91\x8B; \"q\" #1 & 2/3 ";
+  while (true) {
+    std::string next = text + chunk;
+    if (shs::TextCharacters(next).size() > 200) break;
+    text = next;
+  }
+  for (char c = 'a'; shs::TextCharacters(text).size() < 200; c = c == 'z' ? 'a' : c + 1) text += c;
+  CHECK(shs::TextCharacters(text).size() == 200);
+  std::u16string expected;
+  for (const shs::TextPiece& piece : shs::SplitText(text)) expected += piece.units;
+  CHECK(expected.find(u' ') != std::u16string::npos && expected.find(u'\xD83D') != std::u16string::npos);
+
+  Rig r;
+  shs_test::LateReader app;
+  int64_t clock = 0;
+  shs::Typist typist(app.Ports(&clock));
+  r.input.typist = &typist;
+  r.session.Begin(Hello(), shs::DesktopState::kActive, 0);
+  constexpr int64_t t0 = 1'000'000;
+  clock = t0;
+  r.session.OnMessage(p::Text{text}, t0);
+  // An app that keeps up: it reads every millisecond.
+  const int64_t end = RunStrand(r, app, clock, t0, t0 + 10'000'000, [](int64_t) { return true; });
+  CHECK(end > 0);
+  CHECK(app.typed == expected);
+  CHECK(app.injected.size() == 2 * expected.size());
+  bool inOrder = app.injected.size() == 2 * expected.size();
+  for (size_t i = 0; inOrder && i < expected.size(); ++i) {
+    inOrder = !app.injected[2 * i].isReturn && app.injected[2 * i].unit == expected[i] && app.injected[2 * i].down &&
+              app.injected[2 * i + 1].unit == expected[i] && !app.injected[2 * i + 1].down;
+  }
+  CHECK(inOrder);
+  std::printf("  200 characters (%zu UTF-16 units) typed in %lld ms\n", expected.size(),
+              static_cast<long long>((end - t0) / 1'000));
+  CHECK(end - t0 <= 200 * shs::Session::kTextGapMicros + 10'000);
+  CHECK(typist.timeouts() == 0);
 }
 
 TEST(SessionDesktopStateStopsVideoAndResumesWithKeyframe) {
