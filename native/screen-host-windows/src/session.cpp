@@ -184,13 +184,24 @@ void Session::QueueInput(proto::ClientMessage m, int64_t now) {
 }
 
 void Session::PumpInput(int64_t now) {
-  while (!closed_ && !pendingInput_.empty()) {
+  while (!closed_) {
+    if (typing_) {
+      // The app in front has not read the last character yet: everything
+      // after it waits (see Typist).
+      if (!ports_.input->TextDone()) {
+        typingPollMicros_ = now + kTypingPollMicros;
+        return;
+      }
+      typing_ = false;
+    }
+    if (pendingInput_.empty()) return;
     const proto::ClientMessage& m = pendingInput_.front();
     if (const auto* text = std::get_if<proto::Text>(&m)) {
       if (now - lastTextMicros_ < kTextGapMicros) return;
       lastTextMicros_ = now;
       --pendingText_;
       ports_.input->Text(text->text);
+      typing_ = true;
     } else if (const auto* ptr = std::get_if<proto::Pointer>(&m)) {
       ports_.input->Pointer(ptr->x, ptr->y, ptr->buttons);
     } else if (const auto* sc = std::get_if<proto::Scroll>(&m)) {
@@ -203,6 +214,8 @@ void Session::PumpInput(int64_t now) {
 }
 
 int64_t Session::InputDueMicros() const {
+  if (closed_) return -1;
+  if (typing_) return typingPollMicros_;
   if (pendingInput_.empty()) return -1;
   return std::holds_alternative<proto::Text>(pendingInput_.front()) ? lastTextMicros_ + kTextGapMicros : 0;
 }

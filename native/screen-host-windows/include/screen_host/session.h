@@ -99,11 +99,15 @@ class Session {
   static constexpr int64_t kHeartbeatMicros = 2'000'000;
   static constexpr int64_t kLockedTimeoutMicros = 600'000'000;
   static constexpr int64_t kDesktopPollMicros = 250'000;
-  // Text is typed one character per SendInput, this far apart: an app that
-  // falls behind a burst of VK_PACKET events reads later characters as the
-  // last one. Input after the text waits behind it, in order. At most
+  // Text goes to the sink one character at a time, at least this far apart,
+  // and the next waits until the sink's TextDone (the app read it): an app
+  // that falls behind VK_PACKET events reads them as the newest one. Input
+  // after the text waits behind it, in order. At most
   // kMaxPendingText characters wait; the rest of a longer Text is dropped.
   static constexpr int64_t kTextGapMicros = 8'000;
+  // While the app in front has not read the last character (InputSink::
+  // TextDone), the session looks again this often.
+  static constexpr int64_t kTypingPollMicros = 1'000;
   static constexpr size_t kMaxPendingText = 4096;
 
   explicit Session(Ports ports);
@@ -191,6 +195,8 @@ class Session {
   void DropInput();
   std::deque<proto::ClientMessage> pendingInput_;
   size_t pendingText_ = 0;
+  bool typing_ = false;  // Text sent, TextDone not yet true
+  int64_t typingPollMicros_ = 0;
   int64_t lastTextMicros_ = INT64_MIN / 2;
 
   // Cursor.
