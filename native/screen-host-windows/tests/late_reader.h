@@ -72,6 +72,7 @@ struct LateReader {
   char16_t newest = 0;
   bool leftShift = false, rightShift = false;  // as read
   std::u16string typed;
+  bool keepsUp = false;  // reads each SendInput before the next one comes
 
   void Send(const std::vector<shs::TypedKey>& batch) {
     sends.push_back(batch);
@@ -79,6 +80,7 @@ struct LateReader {
       queue.push_back(k);
       if (k.kind == shs::TypedKey::kUnicode) newest = k.code;
     }
+    if (keepsUp) Read();
   }
   void Read() {
     for (const shs::TypedKey& k : queue) {

@@ -1,5 +1,7 @@
 #include "screen_host/input_win.h"
 
+#include <imm.h>
+
 #include <algorithm>
 #include <vector>
 
@@ -39,11 +41,14 @@ constexpr struct {
 }  // namespace
 
 InputInjector::InputInjector()
-    : InputInjector([](std::vector<INPUT>& events) {
-        return SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT));
-      }) {}
+    : InputInjector(
+          [](std::vector<INPUT>& events) {
+            return SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT));
+          },
+          ForegroundKeyboard) {}
 
-InputInjector::InputInjector(Sink sink) : sink_(std::move(sink)) {}
+InputInjector::InputInjector(Sink sink, KeyboardSource keyboard)
+    : sink_(std::move(sink)), keyboard_(std::move(keyboard)) {}
 
 void InputInjector::SetGeometry(const DisplayGeometry& display, int videoW, int videoH) {
   display_ = display;
@@ -104,20 +109,38 @@ void InputInjector::Key(uint32_t keysym, bool down) {
 }
 
 void InputInjector::Text(const std::string& utf8) {
-  for (const TextPiece& piece : SplitText(utf8)) {
-    std::vector<INPUT> events;
-    if (piece.isReturn) {
-      events.push_back(ScanInput(0x1C, false, true));
-      events.push_back(ScanInput(0x1C, false, false));
-    } else {
-      // Each unit down then up; a surrogate pair's units go in order, which
-      // is how SendInput carries characters outside the BMP.
-      for (char16_t u : piece.units) {
-        events.push_back(Unicode(u, true));
-        events.push_back(Unicode(u, false));
+  const TextKeyboard keyboard = keyboard_ ? keyboard_() : TextKeyboard{};
+  HeldModifiers held;
+  held.capsLock = keyboard.capsLock;
+  for (const auto& [scan, extended] : heldKeys_) {
+    if (scan == 0x2A && !extended) held.leftShift = true;
+    else if (scan == 0x36 && !extended) held.rightShift = true;
+    else if (scan == 0x1D || scan == 0x38 || (extended && (scan == 0x5B || scan == 0x5C))) held.other = true;
+  }
+  for (const std::string& character : TextCharacters(utf8)) {
+    for (const std::vector<TypedKey>& batch : CharacterKeys(character, keyboard.layout, held)) {
+      std::vector<INPUT> events;
+      for (const TypedKey& k : batch) {
+        switch (k.kind) {
+          case TypedKey::kScan:
+            events.push_back(ScanInput(k.code, k.extended, k.down));
+            break;
+          case TypedKey::kUnicode:
+            events.push_back(Unicode(static_cast<char16_t>(k.code), k.down));
+            break;
+          case TypedKey::kVk: {
+            INPUT in{};
+            in.type = INPUT_KEYBOARD;
+            in.ki.wVk = k.code;
+            in.ki.wScan = k.scan;
+            in.ki.dwFlags = k.down ? 0 : KEYEVENTF_KEYUP;
+            events.push_back(in);
+            break;
+          }
+        }
       }
+      Send(events);
     }
-    Send(events);
   }
 }
 
@@ -147,6 +170,41 @@ uint32_t TokenIntegrity(HANDLE token) {
 }
 
 }  // namespace
+
+InputInjector::TextKeyboard ForegroundKeyboard() {
+  InputInjector::TextKeyboard keyboard;
+  keyboard.capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
+  HWND fg = GetForegroundWindow();
+  const HKL hkl = GetKeyboardLayout(fg ? GetWindowThreadProcessId(fg, nullptr) : 0);
+  const WORD lang = PRIMARYLANGID(LOWORD(reinterpret_cast<UINT_PTR>(hkl)));
+  if (lang == LANG_CHINESE || lang == LANG_JAPANESE || lang == LANG_KOREAN) {
+    // An IME in its native mode would take real keys into a composition;
+    // VK_PACKET goes past it. Ask (read only, bounded) and fall back.
+    HWND ime = fg ? ImmGetDefaultIMEWnd(fg) : nullptr;
+    DWORD_PTR open = 1, mode = IME_CMODE_NATIVE;
+    if (!ime ||
+        !SendMessageTimeoutW(ime, WM_IME_CONTROL, 0x0005 /* IMC_GETOPENSTATUS */, 0, SMTO_ABORTIFHUNG, 50, &open)) {
+      return keyboard;
+    }
+    if (open && (!SendMessageTimeoutW(ime, WM_IME_CONTROL, 0x0001 /* IMC_GETCONVERSIONMODE */, 0, SMTO_ABORTIFHUNG,
+                                      50, &mode) ||
+                 (mode & IME_CMODE_NATIVE))) {
+      return keyboard;
+    }
+  }
+  keyboard.layout = [hkl](uint32_t cp) -> std::optional<LayoutKey> {
+    if (cp > 0xFFFF) return std::nullopt;
+    const SHORT r = VkKeyScanExW(static_cast<WCHAR>(cp), hkl);
+    if (r == -1) return std::nullopt;
+    const BYTE vk = LOBYTE(r), state = HIBYTE(r);
+    if (state & ~1u) return std::nullopt;  // Ctrl, Alt (AltGr) or more: not a plain key
+    if (MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, hkl) & 0x80000000u) return std::nullopt;  // a dead key
+    const UINT scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl);
+    if (!scan || scan > 0xFF) return std::nullopt;
+    return LayoutKey{vk, static_cast<uint16_t>(scan), (state & 1) != 0};
+  };
+  return keyboard;
+}
 
 bool ForegroundBlocksInjection() {
   static const uint32_t own = [] {

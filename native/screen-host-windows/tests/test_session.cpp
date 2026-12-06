@@ -344,6 +344,16 @@ TEST(SessionLateReaderGetsTheTextExactlyFromLayoutKeys) {
         u"Hello, World! (OK?) ~_~");
 }
 
+TEST(SessionLateReaderStillMisreadsUnicodeEventsItFallsBehindOn) {
+  // Known limit of the Unicode path (emoji, other scripts): an app that
+  // reads late still takes unread packets as the newest one. A surrogate
+  // pair's four events go at once, so its high unit reads as the low one.
+  // The layout path is not affected.
+  shs_test::LateReader app;
+  const std::u16string misread{u'a', char16_t(0xDC4B), char16_t(0xDC4B)};
+  CHECK(TypeInto(app, "a\xF0\x9F\x91\x8B", shs_test::UsLayout, [](int64_t) { return false; }) == misread);
+}
+
 TEST(SessionTypes200CharactersAsExactKeyEvents) {
   // 200 characters with spaces, punctuation and an emoji on a US layout:
   // ASCII as its key (Shift around it where needed), the emoji as Unicode,
@@ -380,9 +390,9 @@ TEST(SessionTypes200CharactersAsExactKeyEvents) {
   }
   CHECK(expectedText.find(u"\U0001F44B") != std::u16string::npos && expectedText.find(u' ') != std::u16string::npos);
   shs_test::LateReader app;
+  app.keepsUp = true;  // an app that keeps up
   int64_t took = 0;
-  // An app that keeps up: it reads every millisecond.
-  const std::u16string typed = TypeInto(app, text, shs_test::UsLayout, [](int64_t) { return true; }, &took);
+  const std::u16string typed = TypeInto(app, text, shs_test::UsLayout, [](int64_t) { return false; }, &took);
   CHECK(app.sends == expected);
   CHECK(typed == expectedText);
   std::printf("  200 characters: %zu SendInput calls, typed in %lld ms\n", app.sends.size(),
