@@ -139,10 +139,12 @@ public final class ScreenHostSession {
   private var previous: CVPixelBuffer?
   /// Rows changed since the last refine (a refine needs at least 2 % of them),
   /// when it went out (at most one every 2 s), and the client's preset (none in
-  /// Data saver).
+  /// Data saver). After a region change the new encoder's first still picture
+  /// is refined at once, also in Data saver ([regionRefine]).
   private var changedRows: [Bool] = []
   private var changedCount = 0
   private var lastRefine: Date?
+  private var regionRefine = false
   private var preset: UInt8 = 0
   static let refineMinRowShare = 0.02
   static let refineInterval: TimeInterval = 2
@@ -477,6 +479,7 @@ public final class ScreenHostSession {
       region = nil
       do { try source.updateRegion(nil, width: videoSize.width, height: videoSize.height) } catch { return }
       guard makeEncoder(videoSize) else { return }
+      regionRefine = true
       send(ScreenHostMessage.region(x: 0, y: 0, width: 0, height: 0).encoded())
       return
     }
@@ -494,6 +497,7 @@ public final class ScreenHostSession {
     latest = nil
     pictures += 1
     guard makeEncoder(out) else { return }
+    regionRefine = true
     send(ScreenHostMessage.region(x: UInt16(rx), y: UInt16(ry), width: UInt16(rw), height: UInt16(rh)).encoded())
   }
 
@@ -549,14 +553,15 @@ public final class ScreenHostSession {
   }
 
   /// On the session queue: the picture [picture] is still the newest, so send
-  /// it once more as a sharp keyframe (waits while the link is behind).
+  /// it once more as a sharp keyframe (waits while the link is behind). The
+  /// first one after a region change skips the 2 s interval and Data saver.
   private func refine(_ picture: Int) {
     guard !closed, picture == pictures, let buffer = latest, let encoder else { return }
-    guard preset != 2 else { latest = nil; return }
+    guard preset != 2 || regionRefine else { latest = nil; return }
     guard !changedRows.isEmpty,
           Double(changedCount) / Double(changedRows.count) >= Self.refineMinRowShare
     else { latest = nil; return }
-    if let lastRefine {
+    if !regionRefine, let lastRefine {
       let wait = Self.refineInterval - Date().timeIntervalSince(lastRefine)
       if wait > 0 {
         queue.asyncAfter(deadline: .now() + wait) { [weak self] in self?.refine(picture) }
@@ -565,6 +570,7 @@ public final class ScreenHostSession {
     }
     guard inFlight <= rate.budgetBytes else { return scheduleRefine(picture) }
     lastRefine = Date()
+    regionRefine = false
     changedRows = Array(repeating: false, count: changedRows.count)
     changedCount = 0
     latest = nil
