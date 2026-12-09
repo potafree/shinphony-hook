@@ -41,8 +41,15 @@ DPI aware (v2) so capture, cursor and input use physical pixels, and keep to
 one instance per session: `shinphony-hook screen arm` starts the app through
 the scheduled task `Shinphony Hook App` only when it is not running.
 
-Not supported yet: RegionRequest (the client keeps zooming the whole
-picture) and CaretWatch (no Caret messages). A display mode change keeps the
+RegionRequest (zoom) works as on the macOS host: the region is clamped to the
+picture and widened to even edges (`PlanRegion` in `src/video_math.cpp`),
+cropped by the video processor at the display's native density (capped by
+the client's size and 3840), encoded by a new encoder (frames of the old one
+are dropped by their epoch), and its first still picture gets one refine
+keyframe 0.3 s later, also in Data saver. Input and cursor stay in
+full-picture pixels; a capture restart drops the region (Region 0).
+
+Not supported yet: CaretWatch (no Caret messages). A display mode change keeps the
 session's video size. The first Ping of a session is answered once capture
 and the encoder have started (about 0.1-0.5 s).
 
