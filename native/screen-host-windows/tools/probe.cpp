@@ -5,7 +5,8 @@
 // no input. --dump writes the video as an Annex B stream.
 //
 //   screen_host_probe --state-dir DIR [--seconds N] [--max WxH] [--dump FILE]
-//                     [--keyframe-at S] [--pause-at S]
+//                     [--keyframe-at S] [--pause-at S] [--preset N]
+//                     [--region-at S x,y,w,h]... (w 0: the whole picture again)
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -72,7 +73,18 @@ int wmain(int argc, wchar_t** argv) {
   // buttons), checked through the host's Cursor messages.
   bool inputCheck = false;  // > 0: Settings with this max fps right after Hello
   std::string givenToken;  // armed already (e.g. by `shinphony-hook screen arm`)
-  int seconds = 5, maxW = 0, maxH = 0, keyframeAt = -1, pauseAt = -1;
+  int seconds = 5, maxW = 0, maxH = 0, keyframeAt = -1, pauseAt = -1, preset = 0;
+  // RegionRequests to send: when (ms), what; and per request when Region
+  // came back and the keyframes after it (ms after the request).
+  struct RegionStep {
+    double atMs = 0;
+    int x = 0, y = 0, w = 0, h = 0;
+    bool sent = false;
+    double askedMs = -1, toldMs = -1;
+    int told[4] = {-1, -1, -1, -1};
+    std::vector<double> keyframesMs;
+  };
+  std::vector<RegionStep> regionSteps;
   for (int i = 1; i < argc; ++i) {
     const std::wstring a = argv[i];
     if (a == L"--state-dir" && i + 1 < argc) stateDir = argv[++i];
@@ -81,6 +93,13 @@ int wmain(int argc, wchar_t** argv) {
     else if (a == L"--keyframe-at" && i + 1 < argc) keyframeAt = _wtoi(argv[++i]);
     else if (a == L"--pause-at" && i + 1 < argc) pauseAt = _wtoi(argv[++i]);
     else if (a == L"--fps" && i + 1 < argc) maxFps = _wtoi(argv[++i]);
+    else if (a == L"--preset" && i + 1 < argc) preset = _wtoi(argv[++i]);
+    else if (a == L"--region-at" && i + 2 < argc) {
+      RegionStep r;
+      r.atMs = _wtof(argv[++i]) * 1000;
+      swscanf_s(argv[++i], L"%d,%d,%d,%d", &r.x, &r.y, &r.w, &r.h);
+      regionSteps.push_back(r);
+    }
     else if (a == L"--log" && i + 1 < argc) logPath = argv[++i];
     else if (a == L"--input-every" && i + 1 < argc) inputEvery = _wtoi(argv[++i]);
     else if (a == L"--input-check") inputCheck = true;
@@ -134,8 +153,8 @@ int wmain(int argc, wchar_t** argv) {
   auto sendMsg = [&](const Bytes& b) { send(s, reinterpret_cast<const char*>(b.data()), static_cast<int>(b.size()), 0); };
   const auto t0 = std::chrono::steady_clock::now();
   sendMsg(p::EncodeClient(p::Hello{1, token, static_cast<uint16_t>(maxW), static_cast<uint16_t>(maxH)}));
-  if (maxFps > 0) {
-    sendMsg(p::EncodeClient(p::Settings{0, 0, static_cast<uint8_t>(maxFps), static_cast<uint16_t>(maxW),
+  if (maxFps > 0 || preset > 0) {
+    sendMsg(p::EncodeClient(p::Settings{static_cast<uint8_t>(preset), 0, static_cast<uint8_t>(maxFps), static_cast<uint16_t>(maxW),
                                         static_cast<uint16_t>(maxH)}));
   }
   DWORD timeout = 200;
@@ -200,6 +219,14 @@ int wmain(int argc, wchar_t** argv) {
       keyframeSent = true;
       sendMsg(p::EncodeClient(p::KeyframeRequest{}));
     }
+    for (RegionStep& r : regionSteps) {
+      if (!r.sent && ms >= r.atMs) {
+        r.sent = true;
+        r.askedMs = ms;
+        sendMsg(p::EncodeClient(p::RegionRequest{static_cast<uint16_t>(r.x), static_cast<uint16_t>(r.y),
+                                                 static_cast<uint16_t>(r.w), static_cast<uint16_t>(r.h)}));
+      }
+    }
     if (pauseAt >= 0 && sec >= pauseAt && !paused) {
       paused = true;
       sendMsg(p::EncodeClient(p::Pause{}));
@@ -226,6 +253,15 @@ int wmain(int argc, wchar_t** argv) {
       ++counts[type];
       const double at = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       if (type == 0x86 && acceptedMs < 0) acceptedMs = at;
+      RegionStep* step = nullptr;  // the last RegionRequest sent
+      for (RegionStep& r : regionSteps) {
+        if (r.sent) step = &r;
+      }
+      if (type == 0x8B && pl.size() == 8 && step) {
+        step->toldMs = at - step->askedMs;
+        for (int k = 0; k < 4; ++k) step->told[k] = (pl[2 * k] << 8) | pl[2 * k + 1];
+      }
+      if (type == 0x83 && pl.size() >= 9 && (pl[8] & 1) && step) step->keyframesMs.push_back(at - step->askedMs);
       if (type == 0x80 && pl.size() >= 7) {
         width = (pl[2] << 8) | pl[3];
         height = (pl[4] << 8) | pl[5];
@@ -311,13 +347,25 @@ int wmain(int argc, wchar_t** argv) {
     std::snprintf(b, sizeof b, "%s%.1f", pongList.empty() ? "" : ",", v);
     pongList += b;
   }
+  std::string regions;
+  for (const RegionStep& r : regionSteps) {
+    char b[160];
+    std::snprintf(b, sizeof b, "%s{\"asked\":[%d,%d,%d,%d],\"region\":[%d,%d,%d,%d],\"regionMs\":%.1f,\"keyframesMs\":[",
+                  regions.empty() ? "" : ",", r.x, r.y, r.w, r.h, r.told[0], r.told[1], r.told[2], r.told[3], r.toldMs);
+    regions += b;
+    for (size_t k = 0; k < r.keyframesMs.size(); ++k) {
+      std::snprintf(b, sizeof b, "%s%.1f", k ? "," : "", r.keyframesMs[k]);
+      regions += b;
+    }
+    regions += "]}";
+  }
   double pongAvg = 0;
   for (double v : pongMs) pongAvg += v;
   if (!pongMs.empty()) pongAvg /= pongMs.size();
   std::printf("{\"ok\":true,\"armMs\":%.1f,\"port\":%d,\"acceptedMs\":%.1f,\"firstFrameMs\":%.1f,\"width\":%d,"
               "\"height\":%d,\"codec\":%d,\"frames\":%d,\"keyframes\":%d,\"fps\":%.1f,\"mbps\":%.2f,\"pongMs\":%.2f,"
-              "\"desktopState\":%d,\"bye\":%d,\"targetMbps\":%.2f,\"inputBlocked\":%d,\"input\":{\"done\":%s,\"toCentreMs\":%.1f,\"backMs\":%.1f,\"state\":%d,\"cursor\":[%d,%d],\"from\":[%d,%d]},\"pongs\":[%s],\"timing\":%s,\"types\":{%s}}\n",
+              "\"desktopState\":%d,\"bye\":%d,\"targetMbps\":%.2f,\"inputBlocked\":%d,\"input\":{\"done\":%s,\"toCentreMs\":%.1f,\"backMs\":%.1f,\"state\":%d,\"cursor\":[%d,%d],\"from\":[%d,%d]},\"pongs\":[%s],\"timing\":%s,\"regions\":[%s],\"types\":{%s}}\n",
               armMs, port, acceptedMs, firstFrameMs, width, height, codec, frames, keyframes, frames / secs,
-              videoBytes * 8 / secs / 1e6, pongAvg, lastDesktop, byeReason, lastTargetBps / 1e6, inputBlocked, inputState == 3 ? "true" : "false", inputMoveMs, inputBackMs, inputState, cursorX, cursorY, origX, origY, pongList.c_str(), lastTiming.c_str(), types.c_str());
+              videoBytes * 8 / secs / 1e6, pongAvg, lastDesktop, byeReason, lastTargetBps / 1e6, inputBlocked, inputState == 3 ? "true" : "false", inputMoveMs, inputBackMs, inputState, cursorX, cursorY, origX, origY, pongList.c_str(), lastTiming.c_str(), regions.c_str(), types.c_str());
   return 0;
 }
