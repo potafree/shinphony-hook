@@ -2,7 +2,9 @@
 
 namespace shs {
 
-HRESULT VideoConverter::Init(ID3D11Device* device, int srcW, int srcH, int dstW, int dstH, int ringSize) {
+HRESULT VideoConverter::Init(ID3D11Device* device, int srcW, int srcH, int dstW, int dstH, const Rect* crop,
+                             int ringSize) {
+  (void)crop;
   device_ = device;
   device->GetImmediateContext(context_.ReleaseAndGetAddressOf());
   HRESULT hr = device_.As(&videoDevice_);

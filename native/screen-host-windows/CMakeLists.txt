@@ -70,7 +70,7 @@ if(WIN32)
   target_link_libraries(screen_host_probe PRIVATE screen_host_win)
 
   target_sources(screen_host_tests PRIVATE tests/test_ticket_watcher_win.cpp tests/test_input_win.cpp tests/test_server_win.cpp tests/test_cursor.cpp
-    tests/test_host_win.cpp)
+    tests/test_host_win.cpp tests/test_convert_win.cpp)
   target_link_libraries(screen_host_tests PRIVATE screen_host_win advapi32)
   endif()
 endif()
