@@ -157,6 +157,7 @@ class Session {
   void Send(proto::Bytes bytes, int64_t encodedMicros = -1);
   void SendStatsIfChanged(int64_t now, bool force);
   void MaybeRefine(int64_t now);
+  void SetRegion(const proto::RegionRequest& request, int64_t now);
   void End(proto::ByeReason reason, const std::string& detail);
 
   Ports ports_;
@@ -182,6 +183,15 @@ class Session {
   bool pictureSinceRefine_ = false;
   double changedShare_ = 0;
   int64_t lastRefineMicros_ = -1;
+  // The first still picture after a region change is refined without the
+  // 2 s interval and the 2 % rule, also in Data saver (once per change).
+  bool regionRefine_ = false;
+
+  // The zoomed region (none: the whole picture) and the epoch of the frames
+  // that show what the client was last told.
+  bool hasRegion_ = false;
+  RegionPlan region_;
+  uint32_t epoch_ = 0;
 
   // Stats and timing.
   uint32_t framesSent_ = 0, refinesSent_ = 0, pictures_ = 0;
