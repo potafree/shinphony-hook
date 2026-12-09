@@ -7,13 +7,18 @@
 
 #include <vector>
 
+#include "screen_host/video_math.h"
+
 namespace shs {
 
 using Microsoft::WRL::ComPtr;
 
 class VideoConverter {
  public:
-  HRESULT Init(ID3D11Device* device, int srcW, int srcH, int dstW, int dstH, int ringSize = 4);
+  // crop: the part of the source (display pixels) scaled into dstW x dstH;
+  // nullptr = the whole source.
+  HRESULT Init(ID3D11Device* device, int srcW, int srcH, int dstW, int dstH, const Rect* crop = nullptr,
+               int ringSize = 4);
   // Converts src (BGRA, srcW x srcH) into the next ring texture and returns it.
   HRESULT Convert(ID3D11Texture2D* src, ID3D11Texture2D** out);
   void set_flush(bool flush) { flush_ = flush; }

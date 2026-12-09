@@ -34,6 +34,10 @@ struct FakeVideo : shs::VideoPipeline {
     s.ok = true;
     s.width = maxW ? maxW : 1920;
     s.height = maxH ? maxH : 1080;
+    s.displayWidth = displayW;
+    s.displayHeight = displayH;
+    fullW = encodeW = s.width;
+    fullH = encodeH = s.height;
     s.codec = shs::Codec::kHevc;
     s.lowLatency = true;
     return s;
@@ -45,6 +49,28 @@ struct FakeVideo : shs::VideoPipeline {
     lastFps = fps;
   }
   void Refine() override { ++refines; }
+
+  // Regions: the display it reports, what it was told, and frames it encodes
+  // (synthetic: the size the encoder would produce, and the epoch).
+  int displayW = 0, displayH = 0;
+  bool regions = true;
+  struct Told {
+    bool whole;
+    shs::RegionPlan plan;
+    uint32_t epoch;
+  };
+  std::vector<Told> told;
+  int encodeW = 0, encodeH = 0;
+  uint32_t epoch = 0;
+  bool SetRegion(const shs::RegionPlan* plan, uint32_t e) override {
+    if (!regions) return false;
+    told.push_back({plan == nullptr, plan ? *plan : shs::RegionPlan{}, e});
+    encodeW = plan ? plan->output.width : fullW;
+    encodeH = plan ? plan->output.height : fullH;
+    epoch = e;
+    return true;
+  }
+  int fullW = 0, fullH = 0;
 };
 
 struct FakeInput : shs::InputSink {
@@ -617,6 +643,224 @@ TEST(SessionStartFailureSaysPermissionMissing) {
                                      [&] { closed = true; }, &video, &input, nullptr, nullptr});
   s.Begin(Hello(), shs::DesktopState::kActive, 0);
   CHECK(closed && out.size() == 1 && out[0].type == 0x8F && out[0].payload[0] == 5);
+}
+
+// Regions (zoom): RegionRequest -> crop at native density, Region to the
+// client, frames of the old encoder dropped, one refine per region change.
+
+Bytes RegionPayload(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+  return Bytes{static_cast<uint8_t>(x >> 8), static_cast<uint8_t>(x), static_cast<uint8_t>(y >> 8),
+               static_cast<uint8_t>(y), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w),
+               static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h)};
+}
+
+// A Rig on a 3840x2160 display sent as 1920x1080, with the first frame out.
+struct RegionRig : Rig {
+  explicit RegionRig(uint8_t preset = 0) {
+    video.displayW = 3840;
+    video.displayH = 2160;
+    std::vector<p::ClientMessage> early;
+    if (preset) early.push_back(p::Settings{preset, 0, 0, 0, 0});
+    session.Begin(Hello(), shs::DesktopState::kActive, 0, early);
+    Encode(10'000, true);
+  }
+  // The pipeline encodes a picture: a frame at its current epoch (keyframes
+  // carry parameter sets of the encoder's size).
+  void Encode(int64_t t, bool key) {
+    shs::EncodedUnit u = Unit(t, key, key ? Bytes{0x42, static_cast<uint8_t>(video.encodeW >> 4)} : Bytes{});
+    u.epoch = video.epoch;
+    session.OnFrame(u, t);
+  }
+};
+
+shs::EncodedUnit At(int64_t t, bool key, uint32_t epoch, uint8_t sps) {
+  shs::EncodedUnit u = Unit(t, key, key ? Bytes{0x42, sps} : Bytes{});
+  u.epoch = epoch;
+  return u;
+}
+
+TEST(SessionRegionCropsAtNativeDensityAndTellsTheClient) {
+  RegionRig r;
+  r.out.clear();
+  r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 100'000);
+  CHECK(r.video.told.size() == 1);
+  if (r.video.told.size() == 1) {
+    const auto& t = r.video.told[0];
+    CHECK(!t.whole && t.epoch == 1);
+    CHECK((t.plan.source == shs::Rect{160, 120, 480, 360}));
+    // Output size == region size at the display's density.
+    CHECK((t.plan.output == shs::Size{320, 240}));
+    CHECK(r.video.encodeW == 320 && r.video.encodeH == 240);
+  }
+  CHECK((r.Types() == std::vector<uint8_t>{0x8B}));  // Region, no new Welcome
+  if (!r.out.empty()) CHECK(r.out[0].payload == RegionPayload(80, 60, 160, 120));
+  // An odd request: the even region around it.
+  r.out.clear();
+  r.session.OnMessage(p::RegionRequest{81, 61, 161, 121}, 200'000);
+  CHECK(r.video.told.size() == 2 && r.video.told.back().epoch == 2);
+  CHECK(r.out.size() == 1 && r.out[0].type == 0x8B && r.out[0].payload == RegionPayload(80, 60, 162, 122));
+  // The same region again: nothing to do.
+  r.out.clear();
+  r.session.OnMessage(p::RegionRequest{80, 60, 162, 122}, 250'000);
+  CHECK(r.video.told.size() == 2 && r.out.empty());
+  // Width 0: the whole picture again, at full size.
+  r.session.OnMessage(p::RegionRequest{0, 0, 0, 0}, 300'000);
+  CHECK(r.video.told.size() == 3 && r.video.told.back().whole && r.video.told.back().epoch == 3);
+  CHECK(r.video.encodeW == 1920 && r.video.encodeH == 1080);
+  CHECK(r.out.size() == 1 && r.out[0].type == 0x8B && r.out[0].payload == RegionPayload(0, 0, 0, 0));
+  // Already whole: nothing.
+  r.session.OnMessage(p::RegionRequest{0, 0, 0, 0}, 400'000);
+  CHECK(r.video.told.size() == 3 && r.out.size() == 1);
+  CHECK(r.Count(0x80) == 0);  // input and cursor stay in full-picture pixels
+}
+
+TEST(SessionRegionDropsFramesOfTheOldEncoder) {
+  RegionRig r;
+  r.out.clear();
+  r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 100'000);
+  r.out.clear();
+  // Late frames of the whole-picture encoder (epoch 0): dropped.
+  r.session.OnFrame(At(90'000, false, 0, 0), 101'000);
+  r.session.OnFrame(At(95'000, true, 0, 0x78), 102'000);
+  CHECK(r.Count(0x83) == 0 && r.Count(0x82) == 0);
+  // The region encoder's keyframe: its parameter sets first, then the frame.
+  r.session.OnFrame(At(110'000, true, 1, 0x14), 120'000);
+  CHECK((r.Types() == std::vector<uint8_t>{0x82, 0x83}));
+  r.session.OnFrame(At(130'000, false, 1, 0), 140'000);
+  CHECK(r.Count(0x83) == 2);
+  // Back to the whole picture: parameter sets again even if they match the
+  // first encoder's.
+  r.session.OnMessage(p::RegionRequest{0, 0, 0, 0}, 200'000);
+  r.out.clear();
+  r.session.OnFrame(At(205'000, false, 1, 0), 206'000);
+  CHECK(r.out.empty());
+  r.session.OnFrame(At(210'000, true, 2, 0x78), 220'000);
+  CHECK((r.Types() == std::vector<uint8_t>{0x82, 0x83}));
+}
+
+TEST(SessionRefinesTheNewRegionWithin500Ms) {
+  RegionRig r;
+  // A refine of the whole picture just went out (the 2 s interval runs).
+  r.session.OnPicture(0.5, 100'000);
+  r.session.Tick(400'001);
+  CHECK(r.video.refines == 1);
+  // Zoom at 1.0 s; the region's first picture is the current one.
+  r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 1'000'000);
+  r.session.Tick(1'200'000);
+  CHECK(r.video.refines == 1);  // not still long enough
+  r.session.Tick(1'300'001);
+  CHECK(r.video.refines == 2);  // 0.3 s after the change, inside the 2 s interval
+  r.session.Tick(1'900'000);
+  CHECK(r.video.refines == 2);  // once
+  // Small changes in the region: the usual rules again (2 % rows, 2 s).
+  r.session.OnPicture(0.01, 2'000'000);
+  r.session.Tick(2'400'000);
+  CHECK(r.video.refines == 2);
+}
+
+TEST(SessionRefinesTheWholePictureAgainWithin500Ms) {
+  RegionRig r;
+  r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 100'000);
+  r.session.Tick(400'001);
+  CHECK(r.video.refines == 1);
+  r.session.OnMessage(p::RegionRequest{0, 0, 0, 0}, 700'000);
+  r.session.Tick(1'000'001);
+  CHECK(r.video.refines == 2);
+}
+
+TEST(SessionRefinesTwoRegionChanges600MsApart) {
+  RegionRig r;
+  r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 1'000'000);
+  for (int64_t t = 1'000'000; t <= 1'600'000; t += 50'000) r.session.Tick(t);
+  CHECK(r.video.refines == 1);
+  r.session.OnMessage(p::RegionRequest{0, 0, 160, 100}, 1'600'000);
+  // A picture in the new region postpones its refine to 0.3 s after it.
+  r.session.OnPicture(0.3, 1'650'000);
+  r.session.Tick(1'900'000);
+  CHECK(r.video.refines == 1);
+  for (int64_t t = 1'950'000; t <= 2'100'000; t += 50'000) r.session.Tick(t);
+  CHECK(r.video.refines == 2);  // within 0.4 s of the second change
+}
+
+TEST(SessionRefinesOncePerRegionChangeInDataSaver) {
+  RegionRig r(2);
+  r.session.OnPicture(0.9, 100'000);
+  r.session.Tick(1'000'000);
+  CHECK(r.video.refines == 0);  // Data saver: no refine while still
+  r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 1'000'000);
+  r.session.Tick(1'300'001);
+  CHECK(r.video.refines == 1);  // the region's one refine
+  r.session.OnPicture(0.9, 1'500'000);
+  for (int64_t t = 1'500'000; t <= 4'500'000; t += 100'000) r.session.Tick(t);
+  CHECK(r.video.refines == 1);  // later changes: none
+  r.session.OnMessage(p::RegionRequest{0, 0, 0, 0}, 5'000'000);
+  for (int64_t t = 5'000'000; t <= 8'000'000; t += 100'000) r.session.Tick(t);
+  CHECK(r.video.refines == 2);  // the next region change: one more, then still
+}
+
+TEST(SessionRegionRefineWaitsForTheLink) {
+  RegionRig r;
+  shs::EncodedUnit big = Unit(50'000, false);
+  big.sample.assign(400'000, 1);  // over the send budget
+  r.session.OnFrame(big, 60'000);
+  r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 100'000);
+  r.session.Tick(400'001);
+  CHECK(r.video.refines == 0);
+  r.Drain(450'000);
+  r.session.Tick(500'000);
+  CHECK(r.video.refines == 1);
+}
+
+TEST(SessionRegionOnlyWhileActiveAndSupported) {
+  {
+    RegionRig r;
+    r.session.OnMessage(p::Pause{}, 100'000);
+    r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 110'000);
+    CHECK(r.video.told.empty());
+  }
+  {
+    RegionRig r;
+    r.session.OnDesktop(shs::DesktopState::kLocked, 100'000);
+    r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 110'000);
+    CHECK(r.video.told.empty() && r.Count(0x8B) == 0);
+  }
+  {
+    // A pipeline without regions: the client keeps zooming the whole picture.
+    RegionRig r;
+    r.video.regions = false;
+    r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 100'000);
+    CHECK(r.Count(0x8B) == 0);
+    r.session.Tick(500'000);
+    CHECK(r.video.refines == 0);
+  }
+}
+
+TEST(SessionCaptureRestartDropsTheRegion) {
+  RegionRig r;
+  r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 100'000);
+  r.session.OnMessage(p::Pause{}, 200'000);
+  r.out.clear();
+  r.session.OnMessage(p::Resume{}, 300'000);
+  // Welcome, then Region 0 (docs/screen-protocol.md).
+  CHECK(r.out.size() >= 2 && r.out[0].type == 0x80);
+  CHECK(r.Count(0x8B) == 1);
+  for (const Msg& m : r.out) {
+    if (m.type == 0x8B) CHECK(m.payload == RegionPayload(0, 0, 0, 0));
+  }
+  // The region is gone: clearing it again does nothing; a new one is a change.
+  r.out.clear();
+  r.session.OnMessage(p::RegionRequest{0, 0, 0, 0}, 400'000);
+  CHECK(r.out.empty() && r.video.told.size() == 1);
+  r.session.OnMessage(p::RegionRequest{80, 60, 160, 120}, 500'000);
+  CHECK(r.video.told.size() == 2 && r.Count(0x8B) == 1);
+  // A new size from Settings restarts capture too.
+  r.out.clear();
+  r.session.OnMessage(p::Settings{0, 0, 0, 1280, 720}, 600'000);
+  CHECK(r.Count(0x80) == 1 && r.Count(0x8B) == 1);
+  // Frames after a restart keep the epoch the pipeline was last told.
+  r.out.clear();
+  r.session.OnFrame(At(700'000, true, r.video.epoch, 0x50), 710'000);
+  CHECK(r.Count(0x83) == 1);
 }
 
 }  // namespace

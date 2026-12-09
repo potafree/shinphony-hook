@@ -71,6 +71,14 @@ VideoStart DxgiPipeline::Start(int maxWidth, int maxHeight, int64_t bitsPerSecon
     videoW_ = size.width;
     videoH_ = size.height;
   }
+  // A start is the whole picture; the epoch stays (the session keeps it).
+  {
+    std::lock_guard<std::mutex> lock(regionMu_);
+    regionAsked_ = false;
+  }
+  encodeW_ = size.width;
+  encodeH_ = size.height;
+  cropped_ = false;
   encoderFps_ = wantFps_ = fps > 0 ? fps : 30;
   bitsPerSecond_ = bitsPerSecond;
   if (!MakeEncoder()) {
@@ -96,6 +104,8 @@ VideoStart DxgiPipeline::Start(int maxWidth, int maxHeight, int64_t bitsPerSecon
   out.ok = true;
   out.width = size.width;
   out.height = size.height;
+  out.displayWidth = desktopW_;
+  out.displayHeight = desktopH_;
   out.codec = codec_;
   out.lowLatency = encoder_->lowLatency();
   return out;
@@ -115,19 +125,61 @@ bool DxgiPipeline::MakeEncoder() {
   encoder_ = std::make_unique<MfEncoder>();
   EncoderConfig ec;
   ec.codec = codecPref_;
-  {
-    std::lock_guard<std::mutex> lock(geoMu_);
-    ec.width = videoW_;
-    ec.height = videoH_;
-  }
+  ec.width = encodeW_;
+  ec.height = encodeH_;
   ec.fps = encoderFps_;
   ec.bitsPerSecond = static_cast<uint32_t>(bitsPerSecond_.load());
-  if (FAILED(encoder_->Init(device_.Get(), ec, [this](const EncodedFrame& f) { OnEncoded(f); }))) {
+  const uint32_t epoch = epoch_.load();
+  if (FAILED(encoder_->Init(device_.Get(), ec, [this, epoch](const EncodedFrame& f) { OnEncoded(f, epoch); }))) {
     encoder_.reset();
     return false;
   }
   codec_ = encoder_->codec();
   return true;
+}
+
+bool DxgiPipeline::SetRegion(const RegionPlan* plan, uint32_t epoch) {
+  std::lock_guard<std::mutex> lock(regionMu_);
+  regionAsked_ = true;
+  askedWhole_ = plan == nullptr;
+  if (plan) askedPlan_ = *plan;
+  askedEpoch_ = epoch;
+  return true;
+}
+
+bool DxgiPipeline::ApplyRegion() {
+  bool whole;
+  RegionPlan plan;
+  uint32_t epoch;
+  {
+    std::lock_guard<std::mutex> lock(regionMu_);
+    if (!regionAsked_) return true;
+    regionAsked_ = false;
+    whole = askedWhole_;
+    plan = askedPlan_;
+    epoch = askedEpoch_;
+  }
+  int fullW, fullH;
+  {
+    std::lock_guard<std::mutex> lock(geoMu_);
+    fullW = videoW_;
+    fullH = videoH_;
+  }
+  // The crop stays inside the display the converter reads.
+  Rect crop{std::clamp(plan.source.left, 0, desktopW_), std::clamp(plan.source.top, 0, desktopH_),
+            std::clamp(plan.source.right, 0, desktopW_), std::clamp(plan.source.bottom, 0, desktopH_)};
+  if (!whole && (crop.right - crop.left < 2 || crop.bottom - crop.top < 2)) whole = true;
+  encodeW_ = whole ? fullW : plan.output.width;
+  encodeH_ = whole ? fullH : plan.output.height;
+  cropped_ = !whole;
+  crop_ = crop;
+  epoch_ = epoch;
+  refineCapture_ = -1;
+  forceKeyframe_ = true;  // the new encoder starts with the current picture
+  if (FAILED(converter_.Init(device_.Get(), desktopW_, desktopH_, encodeW_, encodeH_, cropped_ ? &crop_ : nullptr))) {
+    return false;
+  }
+  return MakeEncoder();
 }
 
 void DxgiPipeline::SetRate(int64_t bitsPerSecond, int fps) {
@@ -174,17 +226,18 @@ void DxgiPipeline::Encode(int64_t captureMicros, bool keyframe, bool refine) {
   }
 }
 
-void DxgiPipeline::OnEncoded(const EncodedFrame& f) {
+void DxgiPipeline::OnEncoded(const EncodedFrame& f, uint32_t epoch) {
   PackedAccessUnit packed = PackAccessUnit(codec_, f.annexB, f.size);
   EncodedUnit u;
   u.captureMicros = f.captureMicros;
   u.encodedMicros = NowMicros();
   u.keyframe = packed.keyframe;
+  u.epoch = epoch;
   u.parameterSets = std::move(packed.parameterSets);
   u.sample = std::move(packed.sample);
   ++GlobalPipelineCounters().outputs;
   GlobalPipelineCounters().encodeMicros += u.encodedMicros - f.captureMicros;
-  if (f.captureMicros == refineCapture_.load()) {
+  if (epoch == epoch_.load() && f.captureMicros == refineCapture_.load()) {
     u.refine = true;
     refineCapture_ = -1;
     encoder_->SetRefine(false);
@@ -269,6 +322,11 @@ void DxgiPipeline::Loop() {
         continue;
       }
     }
+    if (!ApplyRegion()) {
+      encoder_.reset();  // retried with the next region change or restart
+      Sleep(100);
+      continue;
+    }
     if (wantFps_ != encoderFps_) {
       encoderFps_ = wantFps_.load();
       refineCapture_ = -1;
@@ -313,10 +371,17 @@ void DxgiPipeline::Loop() {
         std::vector<Rect> rects;
         rects.reserve(frame.dirty.size());
         for (const RECT& d : frame.dirty) rects.push_back({d.left, d.top, d.right, d.bottom});
-        if (events_.picture) events_.picture(ChangedRowShare(rects, capture_.height()));
+        // Zoomed in, only changes inside the region count; none there: the
+        // encoded picture is the same (no metadata: assume it changed).
+        const double share = !cropped_ ? ChangedRowShare(rects, capture_.height())
+                             : rects.empty() ? 1.0
+                                             : ChangedRowShareIn(rects, crop_);
         havePicture = true;
-        pending = true;
-        pendingCapture = frame.acquiredMicros;
+        if (share > 0 || !cropped_) {
+          if (events_.picture) events_.picture(share);
+          pending = true;
+          pendingCapture = frame.acquiredMicros;
+        }
       }
     }
     if (pending && (!events_.admit || events_.admit(std::max(pendingCapture, NowMicros())))) {

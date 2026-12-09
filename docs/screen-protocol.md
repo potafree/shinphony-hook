@@ -96,7 +96,8 @@ Host → client
   back to the normal mode when the system refuses it.
 - Colour: the video is 4:2:0, BT.709, limited (video) range. A stream may carry no colour description in its VUI
   (the Windows host's Media Foundation encoders leave it out); the client then assumes BT.709 limited range.
-- Windows host: DXGI Desktop Duplication, a D3D11 video processor for BGRA to NV12 and scaling, and a Media
+- Windows host: DXGI Desktop Duplication, a D3D11 video processor for BGRA to NV12, scaling and the region's
+  crop (region edges rounded outward to even full-picture pixels, as Region reports), and a Media
   Foundation hardware encoder with peak-constrained VBR (peak 1.5x the average): with low-latency mode on, some
   hardware encoders overshoot CBR about 3x. See `native/screen-host-windows/README.md` for measured numbers.
 - Rate: at most the client's max fps; no new frame while more than the send backlog (2 x RTT, 50-250 ms) of video

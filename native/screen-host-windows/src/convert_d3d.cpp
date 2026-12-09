@@ -2,7 +2,8 @@
 
 namespace shs {
 
-HRESULT VideoConverter::Init(ID3D11Device* device, int srcW, int srcH, int dstW, int dstH, int ringSize) {
+HRESULT VideoConverter::Init(ID3D11Device* device, int srcW, int srcH, int dstW, int dstH, const Rect* crop,
+                             int ringSize) {
   device_ = device;
   device->GetImmediateContext(context_.ReleaseAndGetAddressOf());
   HRESULT hr = device_.As(&videoDevice_);
@@ -38,7 +39,9 @@ HRESULT VideoConverter::Init(ID3D11Device* device, int srcW, int srcH, int dstW,
   videoContext_->VideoProcessorSetOutputColorSpace(processor_.Get(), &outCs);
   videoContext_->VideoProcessorSetStreamFrameFormat(processor_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
   videoContext_->VideoProcessorSetStreamAutoProcessingMode(processor_.Get(), 0, FALSE);
+  // The region: only this part of the source is scaled into the output.
   RECT src{0, 0, srcW, srcH}, dst{0, 0, dstW, dstH};
+  if (crop) src = RECT{crop->left, crop->top, crop->right, crop->bottom};
   videoContext_->VideoProcessorSetStreamSourceRect(processor_.Get(), 0, TRUE, &src);
   videoContext_->VideoProcessorSetStreamDestRect(processor_.Get(), 0, TRUE, &dst);
   videoContext_->VideoProcessorSetOutputTargetRect(processor_.Get(), TRUE, &dst);

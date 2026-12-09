@@ -103,6 +103,12 @@ void Session::StartVideo(int64_t now) {
   needFormat_ = true;
   sentParameterSets_.clear();
   Send(proto::Welcome(static_cast<uint16_t>(video_.width), static_cast<uint16_t>(video_.height), video_.codec));
+  // A capture restart goes back to the whole picture (the pipeline's Start).
+  regionRefine_ = false;
+  if (hasRegion_) {
+    hasRegion_ = false;
+    Send(proto::Region(0, 0, 0, 0));
+  }
   SendStatsIfChanged(now, true);
 }
 
@@ -162,12 +168,39 @@ void Session::OnMessage(const proto::ClientMessage& message, int64_t now) {
           if (inputAllowed) QueueInput(m, now);
         } else if constexpr (std::is_same_v<T, proto::Clipboard>) {
           if (active) ports_.input->Clipboard(m.text);
+        } else if constexpr (std::is_same_v<T, proto::RegionRequest>) {
+          if (active && !paused_ && videoStarted_) SetRegion(m, now);
         } else {
-          // Hello again, RegionRequest and CaretWatch: not supported by this
-          // host yet; the client keeps the whole picture and its own caret.
+          // Hello again and CaretWatch: not supported by this host yet; the
+          // client keeps its own caret.
         }
       },
       message);
+}
+
+void Session::SetRegion(const proto::RegionRequest& m, int64_t now) {
+  if (m.width == 0) {
+    if (!hasRegion_ || !ports_.video->SetRegion(nullptr, epoch_ + 1)) return;
+    hasRegion_ = false;
+    Send(proto::Region(0, 0, 0, 0));
+  } else {
+    const RegionPlan plan = PlanRegion(m.x, m.y, m.width, m.height, video_.width, video_.height,
+                                       video_.displayWidth, video_.displayHeight, requestW_, requestH_);
+    if (hasRegion_ && plan == region_) return;
+    if (!ports_.video->SetRegion(&plan, epoch_ + 1)) return;
+    hasRegion_ = true;
+    region_ = plan;
+    Send(proto::Region(static_cast<uint16_t>(plan.x), static_cast<uint16_t>(plan.y),
+                       static_cast<uint16_t>(plan.width), static_cast<uint16_t>(plan.height)));
+  }
+  // Frames of the old encoder are dropped; the new one starts with its
+  // parameter sets and a keyframe of the current picture, which gets one
+  // refine once it stays still.
+  ++epoch_;
+  needFormat_ = true;
+  regionRefine_ = true;
+  pictureSinceRefine_ = true;
+  lastPictureMicros_ = now;
 }
 
 void Session::QueueInput(proto::ClientMessage m, int64_t now) {
@@ -215,6 +248,7 @@ void Session::DropInput() {
 void Session::OnFrame(const EncodedUnit& unit, int64_t now) {
   (void)now;
   if (closed_ || paused_ || desktop_ != DesktopState::kActive) return;
+  if (unit.epoch != epoch_) return;  // the encoder before the last region change
   if (!unit.parameterSets.empty() && (needFormat_ || unit.parameterSets != sentParameterSets_)) {
     Send(proto::VideoFormat(video_.codec, unit.parameterSets));
     sentParameterSets_ = unit.parameterSets;
@@ -242,11 +276,13 @@ void Session::OnPicture(double changedShare, int64_t now) {
 void Session::MaybeRefine(int64_t now) {
   if (!pictureSinceRefine_ || paused_ || desktop_ != DesktopState::kActive) return;
   if (now - lastPictureMicros_ < kRefineDelayMicros) return;
-  if (preset_ == 2 || changedShare_ < kRefineMinChangedShare) {
-    pictureSinceRefine_ = false;  // this still picture gets no refine; changes keep adding up
-    return;
+  if (!regionRefine_) {
+    if (preset_ == 2 || changedShare_ < kRefineMinChangedShare) {
+      pictureSinceRefine_ = false;  // this still picture gets no refine; changes keep adding up
+      return;
+    }
+    if (lastRefineMicros_ >= 0 && now - lastRefineMicros_ < kRefineIntervalMicros) return;
   }
-  if (lastRefineMicros_ >= 0 && now - lastRefineMicros_ < kRefineIntervalMicros) return;
   int64_t budget;
   {
     std::lock_guard<std::mutex> lock(rateMu_);
@@ -255,6 +291,7 @@ void Session::MaybeRefine(int64_t now) {
   if (inFlight_.load() > budget) return;  // try again on a later tick
   lastRefineMicros_ = now;
   pictureSinceRefine_ = false;
+  regionRefine_ = false;
   changedShare_ = 0;
   ports_.video->Refine();
 }
