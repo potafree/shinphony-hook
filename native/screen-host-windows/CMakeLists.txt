@@ -31,7 +31,8 @@ target_compile_features(screen_host_core PUBLIC cxx_std_20)
 
 if(SCREEN_HOST_BUILD_TOOLS)
 enable_testing()
-add_executable(screen_host_tests tests/runner.cpp tests/test_main.cpp tests/test_protocol.cpp tests/test_ticket.cpp tests/test_input.cpp tests/test_rate.cpp tests/test_session.cpp)
+add_executable(screen_host_tests tests/runner.cpp tests/test_main.cpp tests/test_protocol.cpp tests/test_ticket.cpp tests/test_input.cpp tests/test_rate.cpp tests/test_session.cpp
+  tests/test_region.cpp)
 target_link_libraries(screen_host_tests PRIVATE screen_host_core)
 add_test(NAME screen_host_tests COMMAND screen_host_tests)
 endif()

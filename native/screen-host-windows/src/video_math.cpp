@@ -31,6 +31,10 @@ double ChangedRowShare(const std::vector<Rect>& rects, int height) {
   return static_cast<double>(count) / height;
 }
 
+double ChangedRowShareIn(const std::vector<Rect>&, const Rect&) { return -1; }
+
+RegionPlan PlanRegion(int, int, int, int, int, int, int, int, int, int) { return {}; }
+
 double Percentile(std::vector<double>& values, double p) {
   if (values.empty()) return 0;
   std::sort(values.begin(), values.end());
