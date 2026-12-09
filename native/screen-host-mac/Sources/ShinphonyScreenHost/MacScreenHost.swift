@@ -65,11 +65,15 @@ public final class CGEventInputSink: ScreenInputSink {
   private var buttons = 0
   private var location = CGPoint.zero
   private var flags: CGEventFlags = []
+  private let now: () -> TimeInterval
 
-  public init(display: CGRect, videoSize: (Int, Int), post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
+  /// [now] is a monotonic clock in seconds, injectable for tests.
+  public init(display: CGRect, videoSize: (Int, Int), post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) },
+              now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
     self.display = display
     self.videoSize = videoSize
     self.post = post
+    self.now = now
   }
 
   func point(x: Int, y: Int) -> CGPoint {
