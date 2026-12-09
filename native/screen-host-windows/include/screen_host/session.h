@@ -17,12 +17,16 @@
 #include "screen_host/nal.h"
 #include "screen_host/protocol.h"
 #include "screen_host/rate.h"
+#include "screen_host/video_math.h"
 
 namespace shs {
 
 struct VideoStart {
   bool ok = false;
   int width = 0, height = 0;  // the video size
+  // The captured display in its own pixels (0 = the video size): a region is
+  // cropped from it at this density.
+  int displayWidth = 0, displayHeight = 0;
   Codec codec = Codec::kHevc;
   bool lowLatency = false;
   std::string error;          // when !ok, for Bye(permission missing)
@@ -41,6 +45,17 @@ class VideoPipeline {
   virtual void SetRate(int64_t bitsPerSecond, int fps) = 0;
   // Encodes the newest picture once more as a sharp keyframe (refine).
   virtual void Refine() = 0;
+  // From the next picture on encodes only plan->source at plan->output (a new
+  // encoder; its first frame is a keyframe of the current picture), or the
+  // whole picture again (nullptr). Frames of the new encoder carry epoch;
+  // frames of the old one may still arrive with the previous epoch. false:
+  // regions are not supported (the session ignores RegionRequest). Start()
+  // goes back to the whole picture and keeps the epoch.
+  virtual bool SetRegion(const RegionPlan* plan, uint32_t epoch) {
+    (void)plan;
+    (void)epoch;
+    return false;
+  }
 };
 
 class InputSink {
@@ -59,6 +74,7 @@ struct EncodedUnit {
   int64_t encodedMicros = 0;
   bool keyframe = false;
   bool refine = false;
+  uint32_t epoch = 0;  // the region it was encoded for (VideoPipeline::SetRegion)
   std::vector<std::vector<uint8_t>> parameterSets;  // when the unit carries them
   std::vector<uint8_t> sample;                      // length-prefixed NAL units
 };
