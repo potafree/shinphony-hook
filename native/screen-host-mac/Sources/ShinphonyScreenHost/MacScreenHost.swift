@@ -65,11 +65,22 @@ public final class CGEventInputSink: ScreenInputSink {
   private var buttons = 0
   private var location = CGPoint.zero
   private var flags: CGEventFlags = []
+  private let now: () -> TimeInterval
+  /// Click counting: AppKit reads the count from the event (mouseEventClickState),
+  /// so the host counts like the HID system does. A down of the same button within
+  /// NSEvent.doubleClickInterval and [clickDistance] points of the previous down is
+  /// the next click; dragged and up events carry the count of their down.
+  private var lastDown: (button: CGMouseButton, time: TimeInterval, at: CGPoint)?
+  private var clicks: [CGMouseButton: Int64] = [:]
+  static let clickDistance: CGFloat = 5
 
-  public init(display: CGRect, videoSize: (Int, Int), post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
+  /// [now] is a monotonic clock in seconds, injectable for tests.
+  public init(display: CGRect, videoSize: (Int, Int), post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) },
+              now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
     self.display = display
     self.videoSize = videoSize
     self.post = post
+    self.now = now
   }
 
   func point(x: Int, y: Int) -> CGPoint {
@@ -86,13 +97,15 @@ public final class CGEventInputSink: ScreenInputSink {
     ]
     var sent = false
     for c in changes where (buttons & c.bit) != (new & c.bit) {
-      let type = new & c.bit != 0 ? c.down : c.up
-      emitMouse(type, c.button)
+      let down = new & c.bit != 0
+      if down { countClick(c.button) }
+      emitMouse(down ? c.down : c.up, c.button, clicks: clicks[c.button] ?? 1)
       sent = true
     }
     if !sent {
       let type: CGEventType = new & 1 != 0 ? .leftMouseDragged : new & 4 != 0 ? .rightMouseDragged : .mouseMoved
-      emitMouse(type, new & 4 != 0 ? .right : .left)
+      let button: CGMouseButton = new & 1 != 0 ? .left : new & 4 != 0 ? .right : .left
+      emitMouse(type, button, clicks: type == .mouseMoved ? 0 : clicks[button] ?? 1)
     }
     buttons = new
   }
@@ -138,10 +151,22 @@ public final class CGEventInputSink: ScreenInputSink {
     }
   }
 
-  private func emitMouse(_ type: CGEventType, _ button: CGMouseButton) {
+  private func countClick(_ button: CGMouseButton) {
+    let t = now()
+    if let last = lastDown, last.button == button, t - last.time <= NSEvent.doubleClickInterval,
+       abs(location.x - last.at.x) <= Self.clickDistance, abs(location.y - last.at.y) <= Self.clickDistance {
+      clicks[button] = (clicks[button] ?? 1) + 1
+    } else {
+      clicks[button] = 1
+    }
+    lastDown = (button, t, location)
+  }
+
+  private func emitMouse(_ type: CGEventType, _ button: CGMouseButton, clicks: Int64) {
     guard let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location,
                           mouseButton: button) else { return }
     e.flags = flags
+    if type != .mouseMoved { e.setIntegerValueField(.mouseEventClickState, value: clicks) }
     post(e)
   }
 
