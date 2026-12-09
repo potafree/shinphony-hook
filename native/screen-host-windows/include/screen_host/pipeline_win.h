@@ -49,16 +49,20 @@ class DxgiPipeline : public VideoPipeline {
   void RequestKeyframe() override { forceKeyframe_ = true; }
   void SetRate(int64_t bitsPerSecond, int fps) override;
   void Refine() override { refineRequested_ = true; }
+  bool SetRegion(const RegionPlan* plan, uint32_t epoch) override;
 
   // For input: the captured display and the video size (thread-safe).
   void Geometry(DisplayGeometry* display, int* videoW, int* videoH);
 
  private:
   void Loop();
-  bool MakeEncoder();  // at encoderFps_ / bitsPerSecond_
+  bool MakeEncoder();  // at encodeW_ x encodeH_, encoderFps_, bitsPerSecond_, for epoch_
+  // Capture thread: a region asked for since the last picture (a new
+  // converter and encoder); false when it could not be made.
+  bool ApplyRegion();
   bool OpenCapture();  // false: not available (secure desktop)
   void Encode(int64_t captureMicros, bool keyframe, bool refine);
-  void OnEncoded(const EncodedFrame& f);
+  void OnEncoded(const EncodedFrame& f, uint32_t epoch);
   void ReportCursor(const CapturedFrame& frame);
 
   PipelineEvents events_;
@@ -79,7 +83,21 @@ class DxgiPipeline : public VideoPipeline {
 
   std::mutex geoMu_;
   DisplayGeometry geometry_{};
+  // videoW_ x videoH_: the full picture (Welcome; input and cursor use it).
   int videoW_ = 0, videoH_ = 0, desktopW_ = 0, desktopH_ = 0;
+
+  // The region: asked for on the session's thread, applied on the capture
+  // thread. encodeW_ x encodeH_ is what the encoder takes, crop_ the part
+  // of the display (none: the whole picture), epoch_ what frames carry.
+  std::mutex regionMu_;
+  bool regionAsked_ = false;
+  bool askedWhole_ = true;
+  RegionPlan askedPlan_;
+  uint32_t askedEpoch_ = 0;
+  int encodeW_ = 0, encodeH_ = 0;
+  bool cropped_ = false;
+  Rect crop_;
+  std::atomic<uint32_t> epoch_{0};
 
   std::thread thread_;
   std::atomic<bool> stop_{false};
