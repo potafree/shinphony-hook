@@ -2,7 +2,10 @@
 // ActivityKit instance; a host credential can never register an activity.
 import { createHash, randomBytes } from 'node:crypto';
 import { clipText, displayText } from './display-text.mjs';
+import { BUNDLES, DEFAULT_BUNDLE } from './apns-core.mjs';
 const hash = value => createHash('sha256').update(value).digest('hex');
+// Live Activity pushes go to the device's app bundle with the ActivityKit suffix.
+const activityTopic = device => `${BUNDLES.includes(device.bundle) ? device.bundle : DEFAULT_BUNDLE}.push-type.liveactivity`;
 const id = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 const fields = (body, names) => {
@@ -416,7 +419,7 @@ export function startActivityRequest({ device, event, jwt, now }) {
   return {
     origin: device.environment === 'sandbox' ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com',
     headers: { ':method': 'POST', ':path': `/3/device/${device.start_token}`,
-      authorization: `bearer ${jwt}`, 'apns-topic': 'net.potafree.shinphony.push-type.liveactivity',
+      authorization: `bearer ${jwt}`, 'apns-topic': activityTopic(device),
       'apns-push-type': 'liveactivity', 'apns-priority': '10',
       'apns-expiration': String(Math.floor(event.expires / 1000)), 'content-type': 'application/json' }, body,
   };
@@ -432,7 +435,7 @@ export function liveActivityRequest({ device, activity, event, jwt, now, alert =
   return {
     origin: device.environment === 'sandbox' ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com',
     headers: { ':method': 'POST', ':path': `/3/device/${activity.token}`,
-      authorization: `bearer ${jwt}`, 'apns-topic': 'net.potafree.shinphony.push-type.liveactivity',
+      authorization: `bearer ${jwt}`, 'apns-topic': activityTopic(device),
       // Follow-time sync goes out at once (5 may be held, and a late push older
       // than the app's own "Following" update is dropped: stuck on Waiting).
       'apns-push-type': 'liveactivity', 'apns-priority': event.live_only || alert ? '10' : '5',

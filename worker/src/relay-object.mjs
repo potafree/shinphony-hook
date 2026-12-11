@@ -51,6 +51,8 @@ export async function relayFor(ctx, env, laneName) {
   return new ProRelay({
     db: durableDatabase(ctx.storage), environment: apns.environment, verification,
     publicRegistration, allowReviewSandbox, freeTier: flag(env.FREE_TIER),
+    // The second app bundle's topic is on unless SPIKE_TOPIC is '0' or 'false'.
+    spikeTopic: !['0', 'false'].includes(String(env.SPIKE_TOPIC ?? '1')),
     purchaseEnvironment: policy.purchaseEnvironment,
     // Auto-start decisions as reason codes only (never hosts, devices or tokens).
     log: (event, fields) => console.log(event, JSON.stringify(fields)),

@@ -4,7 +4,10 @@ import { taskContext } from './task-context.mjs';
 import { clipText } from './display-text.mjs';
 import { agentDetails, agents, e2ePayload } from './agent-event.mjs';
 
-const topic = 'net.potafree.shinphony';
+// The app bundles a device may register with; each is its own APNs topic,
+// signed by the same team provider key. The first is the default.
+export const BUNDLES = Object.freeze(['net.potafree.shinphony', 'net.potafree.shinphony.spike']);
+export const DEFAULT_BUNDLE = BUNDLES[0];
 const states = {
   completed: 'Task completed',
   failed: 'Task failed',
@@ -36,7 +39,8 @@ export function providerToken({ keyId, teamId, privateKey, now = Date.now() }) {
   return `${message}.${sign('sha256', Buffer.from(message), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
 }
 
-export function notificationRequest({ deviceToken, environment, event, jwt, now = Date.now() }) {
+export function notificationRequest({ deviceToken, environment, event, jwt, topic = DEFAULT_BUNDLE, now = Date.now() }) {
+  if (!BUNDLES.includes(topic)) throw new Error('Invalid APNs topic');
   if (!['sandbox', 'production'].includes(environment)) throw new Error('Explicit APNs environment required');
   if (!/^[a-f0-9]{64,512}$/i.test(deviceToken ?? '') || deviceToken.length % 2) throw new Error('Invalid device token');
   if (!jwt) throw new Error('Provider token required');
