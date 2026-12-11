@@ -14,5 +14,5 @@
   "rules": [{ "type": "Data", "globs": ["**/*.cer"] }],
   "durable_objects": { "bindings": [{ "name": "RELAY", "class_name": "RelayObject" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelayObject"] }],
-  "vars": { "FREE_TIER": "1" }
+  "vars": { "FREE_TIER": "1", "SPIKE_TOPIC": "1" }
 }

@@ -90,11 +90,12 @@ export const withPro = Base => class ProRelay extends Base {
     if (!body || typeof body !== 'object' || Array.isArray(body)) deny('invalid_fields', 400);
     if ((method === 'POST' && path === '/v1/register') || (method === 'PUT' && path === '/v1/device')) {
       const { purchaseProof, ...request } = body;
-      const allowed = method === 'POST' ? ['ownerToken', 'invite', 'deviceToken'] : ['deviceToken'];
+      const allowed = method === 'POST' ? ['ownerToken', 'invite', 'deviceToken', 'bundle'] : ['deviceToken', 'bundle'];
       if (Object.keys(request).some(key => !allowed.includes(key)) ||
           typeof request.deviceToken !== 'string' || !/^[a-f0-9]{64,512}$/i.test(request.deviceToken) || request.deviceToken.length % 2) {
         deny('invalid_registration', 400);
       }
+      const bundle = this.bundle(request.bundle);
       // Authenticate the invitation/owner BEFORE spending Apple/network work.
       if (method === 'POST') {
         if (!secret(request.ownerToken) || (!this.publicRegistration && !secret(request.invite))) deny('invalid_registration', 400);
@@ -131,7 +132,7 @@ export const withPro = Base => class ProRelay extends Base {
             this.get("SELECT count(*) n FROM entitlements WHERE json_extract(binding, '$.environment')='Sandbox'").n >= 100) deny('capacity', 503);
         const id = randomBytes(32).toString('base64url');
         this.db.transaction(() => {
-          this.run('INSERT INTO devices (id, owner, token, active, environment) VALUES (?, ?, ?, 1, ?)', id, hash(request.ownerToken), request.deviceToken, this.environment);
+          this.run('INSERT INTO devices (id, owner, token, active, environment, bundle) VALUES (?, ?, ?, 1, ?, ?)', id, hash(request.ownerToken), request.deviceToken, this.environment, bundle);
           this.run('INSERT INTO entitlements VALUES (?,?)', id, JSON.stringify(binding));
         });
         return { ownerToken: request.ownerToken, environment: this.environment };

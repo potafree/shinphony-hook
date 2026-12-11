@@ -2,7 +2,7 @@
 // (worker/). No filesystem, HTTP server or SQLite driver here.
 import { createHash, randomBytes } from 'node:crypto';
 import { createSshPairingTable, handleSshPairing } from './ssh-pairing.mjs';
-import { notificationRequest, providerToken } from './apns-core.mjs';
+import { BUNDLES, DEFAULT_BUNDLE, notificationRequest, providerToken } from './apns-core.mjs';
 import { taskContext } from './task-context.mjs';
 import { agentDetails, detailFields, e2ePayload } from './agent-event.mjs';
 import { AT_SKEW_MS, createActivityTable, handleActivity, liveActivityRequest, startActivityRequest, maybeAutoStart, recordSession, showOnActivity, aggregate, RUNNING_TTL } from './live-activity.mjs';
@@ -34,13 +34,16 @@ export class Relay {
   // Node uses node:sqlite (relay.mjs); the Cloudflare Worker uses a Durable
   // Object's SQLite (worker/). Schema and logic are shared.
   // `log(event, fields)`: optional; reason codes only (auto-start decisions).
-  constructor({ db, now = Date.now, deliver, environment = 'sandbox', log }) {
+  // `spikeTopic`: whether the second app bundle (BUNDLES[1]) may register and
+  // receive pushes. Off: its registrations are refused and nothing is sent.
+  constructor({ db, now = Date.now, deliver, environment = 'sandbox', log, spikeTopic = true }) {
     if (!['sandbox', 'production'].includes(environment)) throw new Error('Invalid environment');
     if (!db) throw new Error('Database adapter required');
     this.now = now;
     this.deliver = deliver;
     this.log = log;
     this.environment = environment;
+    this.spikeTopic = spikeTopic !== false;
     this.db = db;
     this.db.exec(`CREATE TABLE IF NOT EXISTS invites (key TEXT PRIMARY KEY, expires INTEGER);
       CREATE TABLE IF NOT EXISTS devices (
@@ -66,11 +69,23 @@ export class Relay {
     for (const [name, type] of [['apns_status', 'INTEGER'], ['apns_reason', 'TEXT'], ['context_json', 'TEXT'], ['details_json', 'TEXT'], ['live_only', 'INTEGER'], ['start_json', 'TEXT'], ['e2e_json', 'TEXT'], ['route_json', 'TEXT'], ['host_ref', 'TEXT'], ['live_lines', 'INTEGER']]) {
       if (!columns.includes(name)) this.db.exec(`ALTER TABLE events ADD COLUMN ${name} ${type}`);
     }
+    // The app bundle (APNs topic) per device. Rows from before keep the default.
+    if (!this.db.columns('devices').includes('bundle')) {
+      this.db.exec(`ALTER TABLE devices ADD COLUMN bundle TEXT NOT NULL DEFAULT '${DEFAULT_BUNDLE}'`);
+    }
     this.lastClean = -Infinity;
     createActivityTable(this);
     createSshPairingTable(this);
   }
   close() { this.db.close(); }
+  // A registration's bundle: absent means the default; anything else must be a
+  // known bundle that is switched on.
+  bundle(value) {
+    if (value === undefined) return DEFAULT_BUNDLE;
+    if (!BUNDLES.includes(value) || !this.bundleEnabled(value)) fail(400, 'invalid_bundle', 'fields.bundle');
+    return value;
+  }
+  bundleEnabled(bundle) { return bundle === DEFAULT_BUNDLE || (bundle === BUNDLES[1] && this.spikeTopic); }
   get(sql, ...args) { return this.db.prepare(sql).get(...args); }
   run(sql, ...args) { return this.db.prepare(sql).run(...args); }
   clean(force = false) {
@@ -151,15 +166,16 @@ export class Relay {
     }
     if (path === '/v1/inventory') return this.inventory(method, auth, body);
     if (method === 'POST' && path === '/v1/register') {
-      fields(body, ['invite', 'deviceToken', 'ownerToken']);
+      fields(body, ['invite', 'deviceToken', 'ownerToken', 'bundle']);
       if (!validToken(body.deviceToken) || typeof body.invite !== 'string' || body.invite.length !== 43) fail(400, 'invalid_registration');
       if (body.ownerToken !== undefined && (typeof body.ownerToken !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(body.ownerToken))) fail(400, 'invalid_registration');
+      const bundle = this.bundle(body.bundle);
       // New clients persist a CSPRNG owner credential before the first request.
       // Retry can recover a committed registration without consuming another invite.
       if (body.ownerToken) {
-        const existing = this.get('SELECT token FROM devices WHERE owner=?', hash(body.ownerToken));
+        const existing = this.get('SELECT token, bundle FROM devices WHERE owner=?', hash(body.ownerToken));
         if (existing) {
-          if (existing.token !== body.deviceToken) fail(409, 'registration_conflict');
+          if (existing.token !== body.deviceToken || existing.bundle !== bundle) fail(409, 'registration_conflict');
           return { ownerToken: body.ownerToken, environment: this.environment };
         }
       }
@@ -168,14 +184,16 @@ export class Relay {
       const ownerToken = body.ownerToken ?? secret(), id = secret();
       this.db.transaction(() => {
         if (!this.run('DELETE FROM invites WHERE key=?', hash(body.invite)).changes) fail(401, 'invalid_invite');
-        this.run('INSERT INTO devices (id, owner, token, active, environment) VALUES (?, ?, ?, 1, ?)', id, hash(ownerToken), body.deviceToken, this.environment);
+        this.run('INSERT INTO devices (id, owner, token, active, environment, bundle) VALUES (?, ?, ?, 1, ?, ?)', id, hash(ownerToken), body.deviceToken, this.environment, bundle);
       });
       return { ownerToken, environment: this.environment };
     }
     if (path === '/v1/device' && method === 'PUT') {
       const device = this.owner(auth);
-      fields(body, ['deviceToken']);
+      fields(body, ['deviceToken', 'bundle']);
       if (!validToken(body.deviceToken)) fail(400, 'invalid_device_token');
+      // A refresh keeps the stored bundle; naming another one is a conflict.
+      if (body.bundle !== undefined && this.bundle(body.bundle) !== device.bundle) fail(409, 'registration_conflict');
       this.run('UPDATE devices SET token=?, active=1 WHERE id=?', body.deviceToken, device.id);
       return { ok: true };
     }
@@ -293,6 +311,11 @@ export class Relay {
         this.run("UPDATE events SET state='revoked' WHERE host_key=? AND event_id=?", event.host_key, event.event_id);
         return;
       }
+      if (!this.bundleEnabled(device.bundle)) {
+        // Its topic is switched off: nothing goes to APNs for this device.
+        this.run("UPDATE events SET state='failed', apns_reason='TopicDisabled', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE host_key=? AND event_id=?", event.host_key, event.event_id);
+        return;
+      }
       // ActivityKit timestamps have second precision. Keep successive updates
       // ordered without inventing future timestamps or running an idle poll.
       const previousActivity = this.get(`SELECT last_timestamp FROM live_activities
@@ -352,7 +375,7 @@ export function apnsDelivery(config, send, now = Date.now, token = providerToken
       jwt = await token({ ...config, now: now() }); issued = now();
     }
     let request = notificationRequest({ jwt, deviceToken: device.token, environment: device.environment,
-      now: now(), event: { status: event.status, eventId: event.event_id, hostId: event.host,
+      topic: device.bundle, now: now(), event: { status: event.status, eventId: event.event_id, hostId: event.host,
         context: event.context_json ? JSON.parse(event.context_json) : undefined,
         details: event.details_json ? JSON.parse(event.details_json) : undefined,
         ...sealedFields(event) } });
@@ -396,7 +419,7 @@ export function apnsDelivery(config, send, now = Date.now, token = providerToken
     }
     if (alerted) {
       request = notificationRequest({ jwt, deviceToken: device.token, environment: device.environment,
-        now: now(), event: { status: event.status, eventId: event.event_id, hostId: event.host,
+        topic: device.bundle, now: now(), event: { status: event.status, eventId: event.event_id, hostId: event.host,
           context: event.context_json ? JSON.parse(event.context_json) : undefined,
           details: { ...details, visibility: 'silent' }, ...sealedFields(event, true) } });
     }
