@@ -348,7 +348,12 @@ void Session::OnInputBlocked(bool blocked) {
   Send(proto::InputBlocked(blocked));
 }
 
-void Session::OnHostClipboard(const std::string&) {}
+void Session::OnHostClipboard(const std::string& utf8) {
+  if (closed_ || desktop_ != DesktopState::kActive) return;
+  if (utf8.empty() || utf8.size() > kMaxHostClipboardBytes) return;
+  if (!proto::ValidUtf8(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size())) return;
+  Send(proto::HostClipboard(utf8));
+}
 
 void Session::SendStatsIfChanged(int64_t now, bool force) {
   proto::StatsInfo s;
