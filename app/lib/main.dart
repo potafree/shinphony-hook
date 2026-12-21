@@ -46,7 +46,8 @@ Future<void> main(List<String> args) async {
             model.replaceSource(next);
           }
         });
-  model = HookModel(hookCli, host: host, login: platformLoginItem(), updates: updates, macos: Platform.isMacOS);
+  model = HookModel(hookCli, host: host, login: platformLoginItem(), updates: updates, macos: Platform.isMacOS,
+      linux: Platform.isLinux, sessionType: Platform.environment['XDG_SESSION_TYPE']);
   if (updates != null) unawaited(updates.load());
   unawaited(model.refresh());
   Timer.periodic(refreshEvery, (_) => model.refresh());
