@@ -16,23 +16,26 @@ if(MSVC)
   add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 endif()
 
-# Platform-independent pieces: built and tested everywhere.
-add_library(screen_host_core STATIC
-  src/nal.cpp
-  src/input_map.cpp
-  src/protocol.cpp
-  src/rate.cpp
-  src/session.cpp
-  src/ticket.cpp
-  src/video_math.cpp
-)
-target_include_directories(screen_host_core PUBLIC include)
-target_compile_features(screen_host_core PUBLIC cxx_std_20)
+# Platform-independent pieces (../screen-host-core): built and tested
+# everywhere. Its own tests and screen_e2e_probe build when it is configured on
+# its own; here its test sources also go into screen_host_tests.
+set(SCREEN_HOST_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../screen-host-core")
+if(NOT TARGET screen_host_core)
+  add_subdirectory("${SCREEN_HOST_CORE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/screen-host-core")
+endif()
 
 if(SCREEN_HOST_BUILD_TOOLS)
 enable_testing()
-add_executable(screen_host_tests tests/runner.cpp tests/test_main.cpp tests/test_protocol.cpp tests/test_ticket.cpp tests/test_input.cpp tests/test_rate.cpp tests/test_session.cpp
-  tests/test_region.cpp)
+add_executable(screen_host_tests
+  ${SCREEN_HOST_CORE_DIR}/tests/runner.cpp
+  ${SCREEN_HOST_CORE_DIR}/tests/test_main.cpp
+  ${SCREEN_HOST_CORE_DIR}/tests/test_protocol.cpp
+  ${SCREEN_HOST_CORE_DIR}/tests/test_ticket.cpp
+  ${SCREEN_HOST_CORE_DIR}/tests/test_input.cpp
+  ${SCREEN_HOST_CORE_DIR}/tests/test_rate.cpp
+  ${SCREEN_HOST_CORE_DIR}/tests/test_session.cpp
+  ${SCREEN_HOST_CORE_DIR}/tests/test_region.cpp)
+target_include_directories(screen_host_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests)
 target_link_libraries(screen_host_tests PRIVATE screen_host_core)
 add_test(NAME screen_host_tests COMMAND screen_host_tests)
 endif()
