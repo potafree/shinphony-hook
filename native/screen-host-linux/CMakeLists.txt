@@ -34,6 +34,8 @@ add_library(screen_host_linux STATIC
   src/color.cpp
   src/synthetic_source.cpp
   src/encoder.cpp
+  src/encoder_openh264.cpp
+  src/encoder_vaapi.cpp
   src/portal_token.cpp
   src/portal_linux.cpp
 )
