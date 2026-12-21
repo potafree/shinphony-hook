@@ -54,6 +54,7 @@ if(SCREEN_HOST_BUILD_TOOLS)
     tests/test_portal_token.cpp
     tests/test_bitstream.cpp
     tests/test_color.cpp
+    tests/test_encoder_openh264.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
   # The OpenH264 decoder checks what the encoders wrote.
