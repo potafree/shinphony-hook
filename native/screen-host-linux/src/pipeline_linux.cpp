@@ -23,7 +23,7 @@ namespace {
 // ends both (the desktop's screen-sharing indicator goes away).
 class PortalSource : public FrameSource {
  public:
-  PortalSource(std::unique_ptr<PortalSession> portal, std::unique_ptr<FrameSource> stream)
+  PortalSource(std::shared_ptr<PortalSession> portal, std::unique_ptr<FrameSource> stream)
       : portal_(std::move(portal)), stream_(std::move(stream)) {}
   ~PortalSource() override { Stop(); }
   bool Start(std::string* error) override { return stream_->Start(error); }
@@ -37,9 +37,11 @@ class PortalSource : public FrameSource {
   int width() const override { return stream_->width(); }
   int height() const override { return stream_->height(); }
   bool ended() const override { return stream_->ended(); }
+  bool cursorEmbedded() const override { return !portal_->cursorMetadata(); }
+  std::shared_ptr<PortalSession> portal() const override { return portal_; }
 
  private:
-  std::unique_ptr<PortalSession> portal_;
+  std::shared_ptr<PortalSession> portal_;
   std::unique_ptr<FrameSource> stream_;
 };
 
@@ -71,7 +73,8 @@ SourceFactory PortalSources(std::string stateDir, std::function<void(PortalResul
     po.nodeId = portal->streams().front().nodeId;
     const char* env = std::getenv("SHS_PIPEWIRE_DMABUF");
     po.dmabuf = dmabuf && !(env && std::strcmp(env, "0") == 0);
-    return std::make_unique<PortalSource>(std::move(portal), MakePipeWireSource(po));
+    std::shared_ptr<PortalSession> shared(std::move(portal));
+    return std::make_unique<PortalSource>(std::move(shared), MakePipeWireSource(po));
   };
 }
 
@@ -79,8 +82,14 @@ SourceFactory SyntheticSources(int width, int height, int fps, SyntheticAnimatio
   return [=](bool, std::string*) { return MakeSyntheticSource(width, height, fps, animation); };
 }
 
-LinuxPipeline::LinuxPipeline(PipelineEvents events, SourceFactory sources, EncoderKind encoder, CodecPreference codec)
-    : events_(std::move(events)), sources_(std::move(sources)), encoderKind_(encoder), codecPref_(codec) {}
+LinuxPipeline::LinuxPipeline(PipelineEvents events, SourceFactory sources, EncoderKind encoder, CodecPreference codec,
+                             std::shared_ptr<InputLink> link, std::function<DesktopState()> desktop)
+    : events_(std::move(events)),
+      sources_(std::move(sources)),
+      encoderKind_(encoder),
+      codecPref_(codec),
+      link_(std::move(link)),
+      desktop_(std::move(desktop)) {}
 
 LinuxPipeline::~LinuxPipeline() { Stop(); }
 
@@ -131,6 +140,11 @@ VideoStart LinuxPipeline::Start(int maxWidth, int maxHeight, int64_t bitsPerSeco
   refineRequested_ = false;
   cursorX_ = cursorY_ = -1;
   cursorVisible_ = false;
+  cursorMessages_ = !source_->cursorEmbedded();
+  images_ = CursorImages{};
+  reportedDesktop_ = desktop_ ? desktop_() : DesktopState::kActive;
+  lastDesktopCheck_ = NowMicros();
+  if (link_) link_->Publish(source_->portal(), videoW_, videoH_, srcW_, srcH_);
   stop_ = false;
   thread_ = std::thread([this] { Loop(); });
   out.ok = true;
@@ -150,6 +164,7 @@ void LinuxPipeline::Stop() {
   if (source_) {
     source_->Stop();
     source_.reset();
+    if (link_) link_->Publish(nullptr, 0, 0, 0, 0);
   }
 }
 
@@ -281,6 +296,22 @@ void LinuxPipeline::Loop() {
       SleepMs(50);
       continue;
     }
+    if (desktop_ && NowMicros() - lastDesktopCheck_ >= 250'000) {
+      lastDesktopCheck_ = NowMicros();
+      const DesktopState d = desktop_();
+      if (d != reportedDesktop_) {
+        reportedDesktop_ = d;
+        if (events_.desktop) events_.desktop(d);
+      }
+    }
+    if (reportedDesktop_ != DesktopState::kActive) {
+      // Locked: the stream keeps flowing, nothing is encoded (the session
+      // asks for a keyframe once the desktop is back).
+      FrameInfo skip;
+      source_->Next(50, &skip);
+      pending = false;
+      continue;
+    }
     if (refineRequested_.exchange(false) && havePicture) {
       EncodeRefine();
       continue;
@@ -288,7 +319,12 @@ void LinuxPipeline::Loop() {
     FrameInfo f;
     if (source_->Next(pending ? 5 : 50, &f)) {
       ++counters.updates;
-      if (f.cursorUpdated && events_.cursor && srcW_ > 0 && srcH_ > 0) {
+      if (cursorMessages_ && f.cursorShapeUpdated && events_.cursorImage) {
+        if (auto img = images_.Update(f.cursorShape, f.cursorHotX, f.cursorHotY, srcW_, srcH_, videoW_, videoH_)) {
+          events_.cursorImage(img->hotX, img->hotY, img->width, img->height, std::move(img->png));
+        }
+      }
+      if (cursorMessages_ && f.cursorUpdated && events_.cursor && srcW_ > 0 && srcH_ > 0) {
         const int x = std::clamp(static_cast<int>(int64_t{f.cursorX} * videoW_ / srcW_), 0, videoW_);
         const int y = std::clamp(static_cast<int>(int64_t{f.cursorY} * videoH_ / srcH_), 0, videoH_);
         if (x != cursorX_ || y != cursorY_ || f.cursorVisible != cursorVisible_) {
@@ -324,24 +360,17 @@ void LinuxPipeline::Loop() {
   }
 }
 
-namespace {
-
-class DroppedInput : public InputSink {
- public:
-  void Pointer(int, int, uint8_t) override {}
-  void Scroll(int, int, int, int) override {}
-  void Key(uint32_t, bool) override {}
-  void Text(const std::string&) override {}
-  void Clipboard(const std::string&) override {}
-  void ReleaseAll() override {}
-};
-
-}  // namespace
-
 SessionDepsFactory LinuxSessionDeps(LinuxSessionOptions o) {
   return [o](const PipelineEvents& events) {
-    auto video = std::make_unique<LinuxPipeline>(events, o.sources, o.encoder, o.codec);
-    return SessionDeps{std::move(video), std::make_unique<DroppedInput>()};
+    auto link = std::make_shared<InputLink>();
+    auto video = std::make_unique<LinuxPipeline>(events, o.sources, o.encoder, o.codec, link, o.desktop);
+    InputConnector connect = o.input ? o.input(events.clipboard) : PortalInputConnector(events.clipboard);
+    auto blocked = [toSession = events.inputBlocked, toHost = o.inputBlocked](bool b) {
+      if (toSession) toSession(b);
+      if (toHost) toHost(b);
+    };
+    auto input = std::make_unique<LinuxInput>(link, std::move(connect), std::move(blocked));
+    return SessionDeps{std::move(video), std::move(input)};
   };
 }
 

@@ -284,8 +284,28 @@ class PipeWireSource : public FrameSource {
       if (h->flags & SPA_META_HEADER_FLAG_CORRUPTED) picture = false;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    if (auto* c = static_cast<spa_meta_cursor*>(spa_buffer_find_meta_data(buf, SPA_META_Cursor, sizeof(spa_meta_cursor)))) {
+    spa_meta* cm = spa_buffer_find_meta(buf, SPA_META_Cursor);
+    if (auto* c = cm && cm->size >= sizeof(spa_meta_cursor) ? static_cast<spa_meta_cursor*>(cm->data) : nullptr) {
       const bool visible = spa_meta_cursor_is_valid(c);
+      // A new shape comes with a bitmap (bitmap_offset), the position alone
+      // without one.
+      if (visible && c->bitmap_offset >= sizeof(spa_meta_cursor) &&
+          c->bitmap_offset + sizeof(spa_meta_bitmap) <= cm->size) {
+        const auto* bm = SPA_PTROFF(c, c->bitmap_offset, const spa_meta_bitmap);
+        const size_t start = c->bitmap_offset + bm->offset;
+        if (bm->size.width > 0 && bm->size.height > 0 && bm->offset >= sizeof(spa_meta_bitmap) && start < cm->size) {
+          CursorBitmap shape = CursorFromSpa(bm->format, static_cast<int>(bm->size.width),
+                                             static_cast<int>(bm->size.height), bm->stride,
+                                             SPA_PTROFF(c, start, const uint8_t), cm->size - start);
+          if (!shape.rgba.empty()) {
+            pending_.cursorShapeUpdated = true;
+            pending_.cursorShape = std::move(shape);
+            pending_.cursorHotX = c->hotspot.x;
+            pending_.cursorHotY = c->hotspot.y;
+            hasNew_ = true;
+          }
+        }
+      }
       if (visible != cursorVisible_ || (visible && (c->position.x != cursorX_ || c->position.y != cursorY_))) {
         cursorVisible_ = visible;
         if (visible) {

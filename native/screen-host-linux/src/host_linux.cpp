@@ -71,9 +71,25 @@ ScreenHost::ScreenHost(Options options) : options_(std::move(options)) { started
 
 ScreenHost::~ScreenHost() { Stop(); }
 
+std::string ScreenHost::CurrentDesktop() {
+  if (options_.desktop) return options_.desktop();
+  if (desktopMonitor_) return desktopMonitor_->state() == DesktopState::kActive ? "active" : "locked";
+  return "active";
+}
+
 bool ScreenHost::Start(bool enabled) {
   if (watcher_) return true;
-  desktop_ = options_.desktop ? options_.desktop() : "active";
+  const bool testFrames = options_.syntheticWidth > 0 || options_.sources || options_.sessionDeps;
+  if (!options_.desktop && (options_.watchDesktop || !testFrames)) {
+    desktopMonitor_ = DesktopMonitor::Start(options_.desktopWatch, [this](DesktopState d) {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        desktop_ = d == DesktopState::kActive ? "active" : "locked";
+      }
+      if (watcher_) WriteStatus();
+    });
+  }
+  desktop_ = CurrentDesktop();
   Apply(enabled, false);
   watcher_ = std::make_unique<TicketWatcher>(options_.stateDir, [this](const Ticket& t) { return OnTicket(t); });
   if (!watcher_->Start()) {
@@ -104,6 +120,7 @@ void ScreenHost::Stop() {
     watcher_->Stop();
     watcher_.reset();
   }
+  desktopMonitor_.reset();
 }
 
 void ScreenHost::SetEnabled(bool enabled) { Apply(enabled, true); }
@@ -123,11 +140,20 @@ void ScreenHost::Apply(bool enabled, bool remember) {
     if (enabled && !server_) {
       SessionDepsFactory deps = options_.sessionDeps;
       if (!deps) {
-        SourceFactory sources =
-            options_.syntheticWidth > 0
-                ? SyntheticSources(options_.syntheticWidth, options_.syntheticHeight, options_.syntheticFps)
-                : PortalSources(options_.stateDir, [this](PortalResult) { WriteStatus(); });
-        deps = LinuxSessionDeps(sources, options_.encoder, options_.codec);
+        LinuxSessionOptions so;
+        so.sources = options_.sources ? options_.sources
+                     : options_.syntheticWidth > 0
+                         ? SyntheticSources(options_.syntheticWidth, options_.syntheticHeight, options_.syntheticFps)
+                         : PortalSources(options_.stateDir, [this](PortalResult) { WriteStatus(); });
+        so.encoder = options_.encoder;
+        so.codec = options_.codec;
+        so.desktop = [this] { return CurrentDesktop() == "active" ? DesktopState::kActive : DesktopState::kLocked; };
+        so.input = options_.input;
+        so.inputBlocked = [this](bool blocked) {
+          inputBlocked_ = blocked;
+          WriteStatus();
+        };
+        deps = LinuxSessionDeps(std::move(so));
       }
       server_ = std::make_unique<ScreenServer>(
           options_.server, &gate_, deps,
@@ -144,6 +170,7 @@ void ScreenHost::Apply(bool enabled, bool remember) {
           });
       server_->SetSessionChanged([this](bool open) {
         session_ = open;
+        if (!open) inputBlocked_ = false;
         WriteStatus();
       });
       if (!server_->Start()) server_.reset();
@@ -157,7 +184,8 @@ void ScreenHost::Apply(bool enabled, bool remember) {
 }
 
 bool ScreenHost::Granted() {
-  return options_.syntheticWidth > 0 || options_.sessionDeps || ReadPortalToken(options_.stateDir).has_value();
+  return options_.syntheticWidth > 0 || options_.sources || options_.sessionDeps ||
+         ReadPortalToken(options_.stateDir).has_value();
 }
 
 std::optional<TicketAck> ScreenHost::OnTicket(const Ticket& ticket) {
@@ -171,7 +199,7 @@ std::optional<TicketAck> ScreenHost::OnTicket(const Ticket& ticket) {
   }
   std::lock_guard<std::mutex> lock(mu_);
   if (!enabled_ || !server_) return TicketAck::kHostOff;
-  if (desktop_ != "active") return TicketAck::kLocked;
+  if (CurrentDesktop() != "active") return TicketAck::kLocked;
   gate_.ArmToken(ticket.token, NowMicros());
   return TicketAck::kOk;
 }
@@ -188,7 +216,7 @@ PortalResult ScreenHost::RequestGrant(const std::string& parentWindow, std::stri
 void ScreenHost::Refresh() {
   {
     std::lock_guard<std::mutex> lock(mu_);
-    desktop_ = options_.desktop ? options_.desktop() : "active";
+    desktop_ = CurrentDesktop();
   }
   WriteStatus();
 }
@@ -207,7 +235,8 @@ HostStatus ScreenHost::Status() {
   s.enabled = enabled_;
   s.listening = server_ != nullptr && server_->port() != 0;
   s.port = s.listening ? server_->port() : 0;
-  s.screenPermission = s.inputPermission = granted;
+  s.screenPermission = granted;
+  s.inputPermission = granted && !inputBlocked_;
   s.desktop = desktop_;
   s.session = session_;
   return s;

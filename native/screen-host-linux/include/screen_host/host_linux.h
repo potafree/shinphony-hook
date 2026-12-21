@@ -99,6 +99,8 @@ class ScreenHost {
   bool Granted();
   void WriteStatus();
   void MonitorLoop();
+  // "active" or "locked" now (the option, else the monitor).
+  std::string CurrentDesktop();
 
   Options options_;
   TokenGate gate_;
@@ -106,6 +108,8 @@ class ScreenHost {
   std::unique_ptr<ScreenServer> server_;
   std::atomic<bool> enabled_{false};
   std::atomic<bool> session_{false};
+  std::atomic<bool> inputBlocked_{false};  // the running session's input is blocked
+  std::unique_ptr<DesktopMonitor> desktopMonitor_;
   std::mutex mu_;
   std::string desktop_ = "active";
   std::string lastStatus_;
