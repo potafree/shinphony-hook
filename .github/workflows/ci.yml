@@ -6,6 +6,9 @@
 #   screen-core-linux   - native/screen-host-core (C++20, GCC): core tests, screen_e2e_probe
 #   screen-host-windows - the same with MSVC, then native/screen-host-windows: its
 #                         tests and the host, bench and probe tools as an artifact
+#   screen-host-linux   - native/screen-host-linux (GCC): its tests (VA-API skips
+#                         without a render node), the OpenH264 bench, and a check
+#                         that nothing links an x264, x265 or FFmpeg library
 name: CI
 
 on:
@@ -158,6 +161,41 @@ jobs:
           path: ${{ runner.temp }}/screen-host-windows
           if-no-files-found: error
           retention-days: 14
+
+  screen-host-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BUILD: build/linux
+    steps:
+      - uses: actions/checkout@v5
+      # MIT (libva, libdrm), MIT/LGPL-2.1 (PipeWire), LGPL-2.1 (GLib),
+      # BSD-2-Clause (OpenH264). No GPL encoder.
+      - name: Install the libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config \
+            libpipewire-0.3-dev libva-dev libdrm-dev libopenh264-dev libglib2.0-dev
+      - name: Configure (GCC, C++20, warnings are errors)
+        run: >-
+          cmake -S native/screen-host-linux -B "$BUILD" -GNinja
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build "$BUILD" --parallel
+      - name: Tests, the OpenH264 bench and the tools' command line
+        run: ctest --test-dir "$BUILD" --output-on-failure
+      - name: No GPL codec library is linked
+        run: |
+          status=0
+          for b in screen_host_run screen_host_bench screen_host_linux_tests; do
+            ldd "$BUILD/$b"
+            if ldd "$BUILD/$b" | grep -iE 'x264|x265|avcodec|avformat|swscale|gpl'; then
+              echo "::error::$b links a GPL codec library"
+              status=1
+            fi
+          done
+          exit $status
 
   corpora:
     # Slow (about ten minutes): on main and on demand, not on every branch push.
