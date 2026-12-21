@@ -134,6 +134,11 @@ class Session {
   void OnDesktop(DesktopState state, int64_t nowMicros);
   // The pipeline's check of the foreground window: InputBlocked on change.
   void OnInputBlocked(bool blocked);
+  // The host's clipboard changed (another app copied text): Clipboard 0x84.
+  // Not while the desktop is not active; empty, malformed or larger text
+  // than kMaxHostClipboardBytes is not sent.
+  static constexpr size_t kMaxHostClipboardBytes = size_t{1} << 20;
+  void OnHostClipboard(const std::string& utf8);
   void Tick(int64_t nowMicros);
   // Hands waiting input to the sink once its time has come.
   void PumpInput(int64_t nowMicros);

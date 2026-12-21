@@ -348,6 +348,8 @@ void Session::OnInputBlocked(bool blocked) {
   Send(proto::InputBlocked(blocked));
 }
 
+void Session::OnHostClipboard(const std::string&) {}
+
 void Session::SendStatsIfChanged(int64_t now, bool force) {
   proto::StatsInfo s;
   {
