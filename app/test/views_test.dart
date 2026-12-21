@@ -66,8 +66,12 @@ class FakeHost implements ScreenHostControl {
     return hostStatus;
   }
   final requests = <String>[];
+  String? grantFails;
   @override
-  Future<void> requestScreenRecording() async => requests.add('screen');
+  Future<void> requestScreenRecording() async {
+    if (grantFails != null) throw ScreenHostFailure(grantFails!);
+    requests.add('screen');
+  }
   @override
   Future<void> requestAccessibility() async => requests.add('input');
 }
@@ -93,8 +97,9 @@ ScreenStatus status({bool installed = true, bool running = true, bool enabled = 
     });
 
 Future<HookModel> pump(WidgetTester t, HookSource? src,
-    {ScreenHostControl? host, LoginItem? login, bool macos = true, int tab = 0}) async {
-  final model = HookModel(src, host: host ?? const UnavailableScreenHost(), login: login, macos: macos);
+    {ScreenHostControl? host, LoginItem? login, bool macos = true, bool linux = false, String? sessionType, int tab = 0}) async {
+  final model = HookModel(src, host: host ?? const UnavailableScreenHost(), login: login, macos: macos && !linux,
+      linux: linux, sessionType: sessionType);
   await model.refresh();
   t.view.physicalSize = const Size(900, 640);
   t.view.devicePixelRatio = 1;
@@ -260,6 +265,60 @@ void main() {
     await pump(t, FakeSource(status(screen: false, input: false)), tab: 1);
     expect(find.text('Allow'), findsNothing);
     expect(find.text('Open System Settings'), findsNWidgets(2));
+  });
+
+  testWidgets('remote screen on Linux: one desktop portal grant, Allow opens its dialog', (t) async {
+    final host = FakeHost();
+    await pump(t, FakeSource(status(screen: false, input: false)), tab: 1, host: host, linux: true, sessionType: 'wayland');
+    expect(find.text('Desktop Portal (Screen & Input)'), findsOneWidget);
+    expect(find.text('Screen Recording'), findsNothing);
+    expect(find.text('Accessibility'), findsNothing);
+    expect(find.text('Open System Settings'), findsNothing);
+    expect(find.text('Allow'), findsOneWidget);
+    await t.tap(find.byKey(const Key('allow-portal')));
+    await t.pumpAndSettle();
+    expect(host.requests, ['screen']);
+    expect(find.textContaining('Wayland session'), findsOneWidget);
+  });
+
+  testWidgets('remote screen on Linux: granted once covers screen and input', (t) async {
+    await pump(t, FakeSource(status()), tab: 1, host: FakeHost(), linux: true, sessionType: 'wayland');
+    expect(find.text('Desktop Portal (Screen & Input)'), findsOneWidget);
+    expect(find.text('Granted'), findsOneWidget);
+    expect(find.text('Allow'), findsNothing);
+    expect(find.text('Ready'), findsOneWidget);
+  });
+
+  testWidgets('remote screen on Linux: a half grant still offers Allow', (t) async {
+    await pump(t, FakeSource(status(input: false)), tab: 1, host: FakeHost(), linux: true, sessionType: 'wayland');
+    expect(find.byKey(const Key('allow-portal')), findsOneWidget);
+  });
+
+  testWidgets('remote screen on Linux: without the host the grant reads missing', (t) async {
+    await pump(t, FakeSource(status(screen: false, input: false)), tab: 1, linux: true, sessionType: 'wayland');
+    expect(find.text('Allow'), findsNothing);
+    expect(find.text('Missing'), findsOneWidget);
+  });
+
+  testWidgets('remote screen on Linux: X11 and unknown sessions say what works', (t) async {
+    await pump(t, FakeSource(status(screen: false, input: false)), tab: 1, host: FakeHost(), linux: true, sessionType: 'x11');
+    expect(find.textContaining('X11 session'), findsOneWidget);
+    expect(find.textContaining('Wayland'), findsWidgets);
+    await pump(t, FakeSource(status(screen: false, input: false)), tab: 1, host: FakeHost(), linux: true);
+    expect(find.textContaining('Session type unknown'), findsOneWidget);
+  });
+
+  testWidgets('remote screen on Linux: a failed grant is shown', (t) async {
+    final host = FakeHost()..grantFails = 'The desktop\'s dialog was cancelled.';
+    await pump(t, FakeSource(status(screen: false, input: false)), tab: 1, host: host, linux: true, sessionType: 'wayland');
+    await t.tap(find.byKey(const Key('allow-portal')));
+    await t.pumpAndSettle();
+    expect(find.textContaining('dialog was cancelled'), findsOneWidget);
+  });
+
+  testWidgets('remote screen on Linux: no one at the desktop', (t) async {
+    await pump(t, FakeSource(status(desktop: 'none')), tab: 1, host: FakeHost(), linux: true, sessionType: 'wayland');
+    expect(find.textContaining('No graphical session'), findsOneWidget);
   });
 
   testWidgets('older Hook: remote screen asks for an update, calmly', (t) async {
