@@ -21,7 +21,7 @@ endif()
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SHS_DEPS REQUIRED IMPORTED_TARGET
-  libpipewire-0.3 libva libva-drm libdrm openh264 gio-2.0 gio-unix-2.0 xkbcommon)
+  libpipewire-0.3 libva libva-drm libdrm openh264 gio-2.0 gio-unix-2.0 xkbcommon libpng)
 
 set(SCREEN_HOST_LINUX_WARNINGS -Wall -Wextra)
 
@@ -39,6 +39,7 @@ add_library(screen_host_linux STATIC
   src/portal_token.cpp
   src/keymap_linux.cpp
   src/text_linux.cpp
+  src/cursor_linux.cpp
   src/portal_linux.cpp
   src/capture_pipewire.cpp
   src/pipeline_linux.cpp
@@ -64,6 +65,7 @@ if(SCREEN_HOST_BUILD_TOOLS)
     tests/test_host_linux.cpp
     tests/test_keymap_linux.cpp
     tests/test_text_linux.cpp
+    tests/test_cursor_linux.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
   # The OpenH264 decoder checks what the encoders wrote.
