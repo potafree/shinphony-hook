@@ -75,6 +75,8 @@ if(SCREEN_HOST_BUILD_TOOLS)
     tests/test_desktop_state_linux.cpp
     tests/test_input_linux.cpp
     tests/test_host_input_linux.cpp
+    tests/test_e2e_record.cpp
+    tools/e2e_record.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
   # libeis (MIT) plays the compositor's EIS server for the libei backend's
@@ -105,4 +107,16 @@ if(SCREEN_HOST_BUILD_TOOLS)
   set_tests_properties(screen_host_bench_openh264 PROPERTIES PASS_REGULAR_EXPRESSION "\"ok\":true")
   add_test(NAME screen_host_run_help COMMAND screen_host_run --help)
   set_tests_properties(screen_host_run_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: screen_host_run")
+
+  # The end-to-end target window (GTK 3, LGPL, dynamic; a test aid only).
+  pkg_check_modules(SHS_GTK3 IMPORTED_TARGET gtk+-3.0)
+  if(SHS_GTK3_FOUND)
+    add_executable(e2e_target tools/e2e_target.cpp tools/e2e_record.cpp)
+    target_link_libraries(e2e_target PRIVATE PkgConfig::SHS_GTK3)
+    target_compile_options(e2e_target PRIVATE ${SCREEN_HOST_LINUX_WARNINGS})
+    add_test(NAME e2e_target_help COMMAND e2e_target --help)
+    set_tests_properties(e2e_target_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: e2e_target --work-dir")
+  else()
+    message(STATUS "gtk+-3.0 not found: the end-to-end target is not built")
+  endif()
 endif()
