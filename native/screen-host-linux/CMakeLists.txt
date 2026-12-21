@@ -29,6 +29,7 @@ add_library(screen_host_linux STATIC
   src/clock_posix.cpp
   src/posix_fs.cpp
   src/ticket_watcher_posix.cpp
+  src/server_posix.cpp
 )
 target_include_directories(screen_host_linux PUBLIC include)
 target_link_libraries(screen_host_linux PUBLIC screen_host_core Threads::Threads PRIVATE PkgConfig::SHS_DEPS)
@@ -41,6 +42,7 @@ if(SCREEN_HOST_BUILD_TOOLS)
     ${SCREEN_HOST_CORE_DIR}/tests/runner.cpp
     tests/test_util.cpp
     tests/test_ticket_watcher_posix.cpp
+    tests/test_server_posix.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
   # The OpenH264 decoder checks what the encoders wrote.
