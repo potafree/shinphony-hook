@@ -2,7 +2,7 @@ import 'package:flutter/services.dart';
 
 import 'models.dart';
 
-/// The channel the macOS / Windows runner answers when it links the screen
+/// The channel the macOS / Windows / Linux runner answers when it links the screen
 /// host: `setEnabled(bool)` switches it (returns null); `refresh()` re-checks
 /// the grants and desktop, rewrites status.json and returns that status as a
 /// map (an older runner returns null).
@@ -24,7 +24,8 @@ abstract interface class ScreenHostControl {
   /// The host's own status, or null when it does not give one.
   Future<ScreenStatus?> refresh();
 
-  /// Ask macOS for the grant; this also lists the app in System Settings.
+  /// Ask for the grant: macOS lists the app in System Settings; on Linux both
+  /// open the desktop portal's dialog for the one screen and input grant.
   /// Only ever sent from the user's own button.
   Future<void> requestScreenRecording();
   Future<void> requestAccessibility();

@@ -12,6 +12,11 @@ class HookModel extends ChangeNotifier {
   final Updates? updates;
   final ScreenHostControl host;
   final bool macos;
+
+  /// Linux: the one desktop portal grant (screen and input); [sessionType] is
+  /// XDG_SESSION_TYPE (wayland, x11, ...), null when not set.
+  final bool linux;
+  final String? sessionType;
   final LoginItem? login;
   LoginItemState loginState = LoginItemState.unsupported;
   String? loginError;
@@ -32,7 +37,7 @@ class HookModel extends ChangeNotifier {
   String? retireError;
   bool loaded = false;
 
-  HookModel(this.source, {this.host = const UnavailableScreenHost(), this.login, this.updates, this.macos = false});
+  HookModel(this.source, {this.host = const UnavailableScreenHost(), this.login, this.updates, this.macos = false, this.linux = false, this.sessionType});
 
   /// After an update the CLI may live at a new path.
   void replaceSource(HookSource s) {

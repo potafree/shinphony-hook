@@ -62,7 +62,7 @@ class RemoteScreenView extends StatelessWidget {
         ],
         if (model.hostError != null) ...[
           const SizedBox(height: Tok.lg),
-          Text('The screen host did not switch: ${model.hostError}', style: Tok.secondary.copyWith(color: Tok.danger)),
+          Text('The screen host did not do that: ${model.hostError}', style: Tok.secondary.copyWith(color: Tok.danger)),
         ],
         const SizedBox(height: Tok.lg),
         TokCard(
@@ -89,7 +89,7 @@ class RemoteScreenView extends StatelessWidget {
           ]),
         ),
         const SectionLabel('Permissions'),
-        TokCard(
+        if (model.linux) ..._linuxGrant(s) else TokCard(
           child: Column(children: [
             _grant(model.macos ? 'Screen Recording' : 'Screen capture', s.screenPermission, macScreenRecordingPane, screen: true),
             const Divider(height: Tok.xl),
@@ -102,7 +102,15 @@ class RemoteScreenView extends StatelessWidget {
             child: Text('Turn on Shinphony Hook in each list, then come back here.', style: Tok.caption),
           ),
         const SectionLabel('Desktop'),
-        TokCard(child: Text(_desktop(s.desktop), style: Tok.body)),
+        TokCard(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(_desktop(s.desktop), style: Tok.body),
+            if (model.linux) ...[
+              const SizedBox(height: Tok.xs),
+              Text(_session(model.sessionType), style: Tok.caption),
+            ],
+          ]),
+        ),
       ],
     );
   }
@@ -110,9 +118,53 @@ class RemoteScreenView extends StatelessWidget {
   String _desktop(DesktopState d) => switch (d) {
         DesktopState.active => 'Signed in and unlocked',
         DesktopState.locked => 'Signed in, screen locked. Unlock it to share the screen.',
-        DesktopState.none => 'No one is signed in at this computer',
+        DesktopState.none => model.linux
+            ? 'No graphical session for this user at this computer (only SSH, or someone else is in front)'
+            : 'No one is signed in at this computer',
         DesktopState.unknown => 'Unknown',
       };
+
+  String _session(String? type) => switch (type?.toLowerCase()) {
+        'wayland' => 'Wayland session: the desktop portal shares the screen and passes input.',
+        'x11' => 'X11 session: remote screen is made for Wayland. If Allow does not work here, '
+            'sign in with a Wayland session (KDE Plasma or GNOME).',
+        _ => 'Session type unknown (XDG_SESSION_TYPE is not set).',
+      };
+
+  /// Linux: one grant from the desktop portal covers the screen and input
+  /// (RemoteDesktop + ScreenCast); the desktop remembers it.
+  List<Widget> _linuxGrant(ScreenStatus s) {
+    final granted = s.screenPermission && s.inputPermission;
+    return [
+      TokCard(
+        child: Row(children: [
+          StatusDot(granted ? Tok.success : Tok.warning),
+          const SizedBox(width: Tok.md),
+          const Expanded(child: Text('Desktop Portal (Screen & Input)', style: Tok.body)),
+          if (granted)
+            const Text('Granted', style: Tok.secondary)
+          else if (model.host.available)
+            TextButton(
+              key: const Key('allow-portal'),
+              style: TextButton.styleFrom(foregroundColor: Tok.accent),
+              onPressed: () => model.requestGrant(screen: true),
+              child: const Text('Allow'),
+            )
+          else
+            const Text('Missing', style: Tok.secondary),
+        ]),
+      ),
+      if (!granted && model.host.available)
+        const Padding(
+          padding: EdgeInsets.only(top: Tok.sm),
+          child: Text(
+            "Allow opens your desktop's dialog once: pick the screen and allow remote control. "
+            'Your desktop remembers the choice.',
+            style: Tok.caption,
+          ),
+        ),
+    ];
+  }
 
   Widget _grant(String name, bool granted, String pane, {required bool screen}) => Row(children: [
         StatusDot(granted ? Tok.success : Tok.warning),

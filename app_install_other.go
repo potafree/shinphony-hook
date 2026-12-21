@@ -1,4 +1,4 @@
-//go:build !darwin && !windows
+//go:build !darwin && !windows && !linux
 
 package main
 
@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// No Hook App on Linux and the other targets yet: status says not installed
+// No Hook App on the other Unix targets (BSDs): status says not installed
 // and install/update refuse.
 func defaultAppSystem(dir string) appSystem {
 	no := errors.New("app_unsupported")
