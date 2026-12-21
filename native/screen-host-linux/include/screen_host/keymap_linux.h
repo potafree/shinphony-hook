@@ -39,8 +39,9 @@ class XkbKeymap {
   XkbKeymap& operator=(const XkbKeymap&) = delete;
 
   // The key that types keysym in this layout group with no modifier or with
-  // Shift only (AltGr, Ctrl and the rest do not count); the unshifted level
-  // wins, then the lower key code.
+  // Shift only (AltGr, Ctrl and the rest do not count), among key codes an
+  // X11 client can get too (8-255); the unshifted level wins, then the
+  // lower level, then the lower key code.
   std::optional<KeyStroke> Lookup(uint32_t keysym, uint32_t group = 0) const;
   // The same for a Unicode code point (through its keysym).
   std::optional<KeyStroke> LookupChar(uint32_t codePoint, uint32_t group = 0) const;
