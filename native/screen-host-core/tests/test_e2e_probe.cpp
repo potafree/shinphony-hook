@@ -72,7 +72,7 @@ TEST(ProbeMeasuresFramesLatencyAndPongs) {
 
   CHECK(r.ok);
   CHECK(r.step.empty());
-  CHECK(r.port == host.port());
+  CHECK(r.port == o.port && o.port > 0);
   CHECK(r.acceptedMs >= 0);
   CHECK(r.welcomeMs >= r.acceptedMs);
   CHECK(r.firstFrameMs >= r.welcomeMs);
