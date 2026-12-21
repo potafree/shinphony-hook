@@ -139,3 +139,15 @@ Findings on this GPU:
   limited range for this host.
 - Both streams decode cleanly (ffmpeg): HEVC Main / H.264 High, 4:2:0, no
   B-frames, parameter sets in every keyframe.
+
+## End-to-end target
+
+`e2e_target.exe --work-dir DIR [--windowed WxH] [--set-clipboard TEXT]` (Win32
+and GDI) opens a window that paints a 60 Hz frame counter, six colour swatches
+and click targets, has an Edit control, and records what reaches it in DIR
+(`ready.json`, `lost`, `events.jsonl`, `typed.txt`, `status.json`), the same
+files the Linux and macOS targets write. Coordinates are physical client
+pixels (the target is per-monitor DPI aware). Run it in the signed-in console
+session (`tool/run_interactive.ps1`); it is in the `screen-host-windows-tools`
+artifact. The recorder (`tools/e2e_record.cpp`) is portable C++20 and its tests
+run in `screen_host_tests` on any platform.
