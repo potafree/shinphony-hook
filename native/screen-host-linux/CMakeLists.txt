@@ -38,6 +38,7 @@ add_library(screen_host_linux STATIC
   src/encoder_vaapi.cpp
   src/portal_token.cpp
   src/keymap_linux.cpp
+  src/text_linux.cpp
   src/portal_linux.cpp
   src/capture_pipewire.cpp
   src/pipeline_linux.cpp
@@ -62,6 +63,7 @@ if(SCREEN_HOST_BUILD_TOOLS)
     tests/test_encoder_vaapi.cpp
     tests/test_host_linux.cpp
     tests/test_keymap_linux.cpp
+    tests/test_text_linux.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
   # The OpenH264 decoder checks what the encoders wrote.
