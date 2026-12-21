@@ -76,7 +76,8 @@ it ends); the Hook App does not update itself while it is true. Another `v` is i
 
 `screenHostAppPath() (string, bool)`, `launchScreenHost(stateDir string) error`,
 `screenConsoleDesktop() string` in `screen_launch_<os>.go`; the process start
-time in `screen_proc_<os>.go`. Linux and other targets report not installed.
+time in `screen_proc_<os>.go`. Targets other than macOS, Windows and Linux report
+not installed.
 
 Every launcher starts the app with `--background --state-dir <the CLI's state dir>`;
 the app (for `cli.json` and its CLI calls) and its host take the state dir from
@@ -112,6 +113,115 @@ the app (for `cli.json` and its CLI calls) and its host take the state dir from
 - Desktop: the console session from WTS (`WTSGetActiveConsoleSessionId`,
   `WTSSessionInfoEx`): `none` when nobody or another user is signed in there or the
   session is disconnected, `locked` when its lock state says so, else `active`.
+
+### Linux
+
+- App: `shinphony_hook_app` (the Flutter runner at the root of the relocatable
+  bundle), first found of `<Hook folder>/hook-app/` and
+  `~/.local/lib/shinphony-hook-app/` (a regular file, `lstat`; links are not
+  followed). With `SHINPHONY_HOOK_APP_DIR` (tests, CI) only
+  `<that dir>/shinphony-hook-app/` counts.
+- Desktop: logind (`loginctl show-user <uid> -p Display -p Sessions`, then
+  `loginctl show-session <id>` for each): `active` when one of this user's
+  sessions is a local (`Remote=no`) `wayland` or `x11` session of class `user`
+  that is `Active=yes` and `State=active`; `locked` when that session's
+  `LockedHint` is `yes` (KDE Plasma and GNOME set it while their lock screen is
+  up); otherwise `none` (only SSH sessions, a greeter, another user in front, a
+  container without logind). Without `loginctl` the session files in
+  `/run/systemd/sessions/` are read instead; they carry no lock state, so a
+  running host's own `locked` is what `screen status` reports then.
+- Launch: a process started from the SSH session that runs the CLI has no
+  Wayland or X11 display. The CLI starts the app in the user's `systemd --user`
+  manager instead, which holds the graphical session's environment
+  (`WAYLAND_DISPLAY`, `DISPLAY`: Plasma and GNOME import them when the session
+  starts). `systemctl` and `systemd-run` get `XDG_RUNTIME_DIR=/run/user/<uid>`
+  and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus`, so this works
+  from an SSH login whatever its environment says.
+  - When `status.json` names a running host (the PID's start time from
+    `/proc/<pid>/stat` within 5 s of `startedAt`), nothing is started: it
+    watches the tickets folder itself.
+  - When `app install` wrote the user unit for this app and this state dir:
+    `systemctl --user start app-net.potafree.shinphony.hook.service`.
+  - Otherwise (no unit, a unit for another state dir, the unit failed to start,
+    or `SHINPHONY_HOOK_APP_DIR` set): a transient service,
+    `systemd-run --user --unit=app-net.potafree.shinphony.hook@<8 hex of the
+    state dir's SHA-256>.service --collect --property=PartOf=graphical-session.target
+    -- <app> --background --state-dir <the CLI's state dir>`.
+  - Unit names follow systemd's naming for desktop applications,
+    `app-<application id>[@<instance>].service`: xdg-desktop-portal reads the
+    application id of a host (not sandboxed) app from it, so the portal's grant
+    and restore token belong to `net.potafree.shinphony.hook`.
+
+### Linux: `app install` / `app update`
+
+- Target: `app/linux-amd64` (and `app/linux-arm64` once it is published; the
+  CLI asks for `app/linux-<GOARCH>`). The zip is the Flutter release bundle
+  (`flutter build linux --release`, packed by `app/tool/package_linux.sh`): one
+  top folder `shinphony-hook-app/` (or the bundle at the zip's root) holding
+  `shinphony_hook_app`, `lib/libflutter_linux_gtk.so`, `lib/libapp.so` and
+  `data/` (`icudtl.dat`, `flutter_assets/` with `version.json`). It is unsigned
+  and pinned by hash in the signed release, like Windows.
+- Checks after TUF's hash and length: `shinphony_hook_app` and the Flutter
+  library are regular files holding ELF64 little-endian images for this CPU
+  (`e_machine` 62 for amd64, 183 for arm64), the target's `bundleId` is
+  `net.potafree.shinphony.hook`, and `data/flutter_assets/version.json`
+  (`version` + `build_number`) is the version the release names.
+- Location: the app found as above is replaced where it is; a fresh install
+  goes to `~/.local/lib/shinphony-hook-app/`. Like the other platforms the zip
+  is unpacked into `.shinphony-hook-app.new` next to it, the running app is
+  stopped, the folders are swapped (the previous one kept as
+  `.shinphony-hook-app.old`), the new app is started and must write
+  `status.json` from a new process within 30 s, or the previous app is put back
+  and started.
+- Stop: `SIGTERM` to the PID in `status.json`, only when that process's start
+  time (`/proc/<pid>/stat`) is within 5 s of `startedAt` (never a process that
+  reused the PID); after 10 s `SIGKILL`.
+- Desktop integration, written on every start by `app install` / `update`
+  (never with `SHINPHONY_HOOK_APP_DIR`), owner-only, atomically:
+  - `$XDG_DATA_HOME/applications/net.potafree.shinphony.hook.desktop`
+    (default `~/.local/share`): `Exec=<app>`, `Icon=<app
+    folder>/data/flutter_assets/assets/icon/app_icon_256.png`,
+    `StartupWMClass=net.potafree.shinphony.hook`. The file name is the
+    application id, which is also the app's GTK application id and Wayland
+    app id, so Plasma and GNOME (and their portal dialogs) show the app by
+    name and icon.
+  - `$XDG_CONFIG_HOME/systemd/user/app-net.potafree.shinphony.hook.service`
+    (default `~/.config`): `PartOf=graphical-session.target`,
+    `After=graphical-session.target`, `Type=exec`,
+    `ExecStart="<app>" --background --state-dir "<state dir>"`, and
+    `WantedBy=graphical-session.target`. It is not enabled; `systemctl --user
+    enable app-net.potafree.shinphony.hook.service` starts the app with the
+    desktop session. `systemctl --user daemon-reload` runs when it changed.
+  - Paths holding `"`, `` ` ``, `$`, `\`, `%` or control characters are not
+    written into either file; the app is then started as a transient service.
+
+### Linux: the desktop portal grant (KDE Plasma, GNOME)
+
+The host (`native/screen-host-linux`) uses one combined XDG desktop portal
+session, RemoteDesktop (keyboard and pointer) with ScreenCast (one monitor),
+so one approval covers the screen and input. Wayland only; an X11 session
+gets the setup guidance.
+
+1. The user opens Shinphony Hook on the Linux desktop, **Remote screen**. The
+   grants show as one row, **Desktop Portal (Screen & Input)**, with the
+   session type (`XDG_SESSION_TYPE`).
+2. **Allow** (`requestScreenRecording`; `requestAccessibility` is the same
+   call) opens the portal's dialog, placed over the app's window (`wayland:`
+   handle through xdg-foreign, or `x11:` window id). On KDE Plasma
+   (`xdg-desktop-portal-kde`) it asks for remote control and which screen to
+   share; on GNOME (`xdg-desktop-portal-gnome`) the screen-sharing and
+   remote-desktop dialog. The call answers when the user chooses; a cancelled
+   dialog is shown in the app.
+3. The portal returns a restore token (`persist_mode` 2, kept until revoked),
+   saved in `<state>/screen-host/portal-token.json` (`0600`). `status.json`
+   then has `permissions.screen` and `permissions.input` true.
+4. A phone's connection afterwards restores the session from that token
+   without a dialog. A phone never opens one: without a token, or when the
+   portal would ask again, `screen arm` answers `permission-missing` and the
+   app tells the user to press Allow on the desktop.
+5. Removing `portal-token.json` (or revoking the grant in the desktop's
+   settings, where it offers that) withdraws it; the next connection then
+   answers `permission-missing`.
 
 ## `cli.json`: where the current CLI is
 

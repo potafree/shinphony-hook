@@ -64,6 +64,7 @@ sequence:
 | --- | --- |
 | `app/darwin-universal` | a zip of the signed, notarized and stapled macOS app (x86_64 and arm64) |
 | `app/windows-amd64`, `app/windows-arm64` | later |
+| `app/linux-amd64` | a zip of the Flutter Linux release bundle (`app/tool/package_linux.sh`), unsigned, pinned by hash; see `docs/screen-host.md` |
 
 The target's `custom` field (contract `apiVersion: 1`) carries `kind: "app"`,
 the platform, the app version (`CFBundleShortVersionString+CFBundleVersion` on
