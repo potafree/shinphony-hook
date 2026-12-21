@@ -348,16 +348,17 @@ TEST(PortalNotifyBackendCallsRemoteDesktop) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  const std::string o = "objectpath '" + session + "', @a{sv} {}, ";
+  const std::string o = "'" + session + "', {}, ";
   std::lock_guard<std::mutex> lock(mu);
-  CHECK((calls == Log{"NotifyPointerMotionAbsolute (" + o + "uint32 57, 1280.0, 360.0)",
-                      "NotifyPointerMotionAbsolute (" + o + "uint32 57, 2559.0, 1439.0)",
-                      "NotifyPointerButton (" + o + "272, uint32 1)",
-                      "NotifyPointerAxisDiscrete (" + o + "uint32 0, -3)",
-                      "NotifyPointerAxisDiscrete (" + o + "uint32 1, 2)",
-                      "NotifyKeyboardKeycode (" + o + "30, uint32 0)",
-                      "NotifyKeyboardKeysym (" + o + "16797536, uint32 1)"}));
-  if (calls.size() != 7) {
+  const Log expected = Log{"NotifyPointerMotionAbsolute (" + o + "57, 1280.0, 360.0)",
+                      "NotifyPointerMotionAbsolute (" + o + "57, 2559.0, 1439.0)",
+                      "NotifyPointerButton (" + o + "272, 1)",
+                      "NotifyPointerAxisDiscrete (" + o + "0, -3)",
+                      "NotifyPointerAxisDiscrete (" + o + "1, 2)",
+                      "NotifyKeyboardKeycode (" + o + "30, 0)",
+                      "NotifyKeyboardKeysym (" + o + "16797536, 1)"};
+  CHECK(calls == expected);
+  if (calls != expected) {
     for (const std::string& c : calls) std::fprintf(stderr, "  %s\n", c.c_str());
   }
   g_object_unref(client);
