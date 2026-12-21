@@ -9,21 +9,25 @@ video processor, Media Foundation hardware encoders, SendInput).
 
 ## Layout
 
+The platform-independent pieces live in `native/screen-host-core` (shared
+with other hosts); this folder adds the Windows parts and links
+`screen_host_core`.
+
 | Path | What |
 | --- | --- |
-| `src/protocol.cpp` | Engine C framing, strict client message decoding, host message encoding (DesktopState 0x8E included). |
-| `src/session.cpp` | One session, platform-independent, behind interfaces (video pipeline, input sink, transport): Welcome/Stats/VideoFormat, Pong, Settings, Pause/Resume, input only while the desktop is active, DesktopState, refine, Stats/Timing, cursor messages, rate admission. |
-| `src/rate.cpp` | Pacing: max fps, send budget 2 x RTT, bitrate back-off and climb (the macOS host's rules). |
-| `src/ticket.cpp`, `src/ticket_watcher_win.cpp` | Ticket names and JSON, acks, the token gate (single use, 60 s, every nonce remembered); the folder watcher with owner-only ACL checks. |
-| `src/input_map.cpp`, `src/input_win.cpp` | Keysyms to US-position scan codes or Unicode, text runs, virtual-desktop coordinates; the SendInput injector and the clipboard. |
+| `../screen-host-core/src/protocol.cpp` | Engine C framing, strict client message decoding, host message encoding (DesktopState 0x8E included). |
+| `../screen-host-core/src/session.cpp` | One session, platform-independent, behind interfaces (video pipeline, input sink, transport): Welcome/Stats/VideoFormat, Pong, Settings, Pause/Resume, input only while the desktop is active, DesktopState, refine, Stats/Timing, cursor messages, rate admission. |
+| `../screen-host-core/src/rate.cpp` | Pacing: max fps, send budget 2 x RTT, bitrate back-off and climb (the macOS host's rules). |
+| `../screen-host-core/src/ticket.cpp`, `src/ticket_watcher_win.cpp` | Ticket names and JSON, acks, the token gate (single use, 60 s, every nonce remembered); the folder watcher with owner-only ACL checks. |
+| `../screen-host-core/src/input_map.cpp`, `src/input_win.cpp` | Keysyms to US-position scan codes or Unicode, text runs, virtual-desktop coordinates; the SendInput injector and the clipboard. |
 | `src/server_win.cpp` | 127.0.0.1, first free port of 47310-47319 (exclusive), pre-auth rules, one session on a strand + reader + writer. |
 | `src/pipeline_win.cpp` | A session's capture thread: Desktop Duplication -> video processor -> encoder, cursor (PNG via `src/cursor_win.cpp`), secure desktop polling. |
 | `src/host_win.cpp` | `ScreenHost`: what the Hook App embeds (C++ class and C API), status.json. |
 | `src/d3d.cpp`, `src/capture_dxgi.cpp`, `src/convert_d3d.cpp`, `src/encoder_mf.cpp` | Device, Desktop Duplication, BGRA to NV12 scaling, the asynchronous hardware MFT (HEVC else H.264, low latency, peak-constrained VBR, refine mode). |
-| `src/nal.cpp`, `src/video_math.cpp` | Annex B to length-prefixed NAL units, picture size, changed rows, percentiles. |
+| `../screen-host-core/src/nal.cpp`, `../screen-host-core/src/video_math.cpp` | Annex B to length-prefixed NAL units, picture size, changed rows, percentiles. |
 | `bench/` | `screen_host_bench`: capture -> convert -> encode for N seconds, one JSON line. |
 | `tools/` | `screen_host_run` (the host on its own) and `screen_host_probe` (an engine C client for end-to-end checks). |
-| `tests/` | Unit tests (`screen_host_tests`); Windows parts run against temp folders, loopback ports 47380-47399 and capturing sinks. |
+| `tests/` | Unit tests (`screen_host_tests`: the core's tests from `../screen-host-core/tests` and the Windows parts); Windows parts run against temp folders, loopback ports 47380-47399 and capturing sinks. |
 
 ## In the Hook App
 
@@ -42,7 +46,7 @@ one instance per session: `shinphony-hook screen arm` starts the app through
 the scheduled task `Shinphony Hook App` only when it is not running.
 
 RegionRequest (zoom) works as on the macOS host: the region is clamped to the
-picture and widened to even edges (`PlanRegion` in `src/video_math.cpp`),
+picture and widened to even edges (`PlanRegion` in `../screen-host-core/src/video_math.cpp`),
 cropped by the video processor at the display's native density (capped by
 the client's size and 3840), encoded by a new encoder (frames of the old one
 are dropped by their epoch), and its first still picture gets one refine

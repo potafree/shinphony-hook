@@ -1,4 +1,4 @@
-// Unit tests for the platform-independent parts of the Windows screen host.
+// Unit tests for the platform-independent screen host core.
 // No test framework: each CHECK prints the failing expression and the runner
 // exits non-zero when any check failed.
 #include <cstdint>
