@@ -6,9 +6,9 @@ name: App
 on:
   push:
     branches: ["**"]
-    paths: ["app/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "native/screen-host-core/**", "native/screen-host-linux/**", ".github/workflows/app.yml"]
   pull_request:
-    paths: ["app/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "native/screen-host-core/**", "native/screen-host-linux/**", ".github/workflows/app.yml"]
   workflow_dispatch:
 
 permissions:
@@ -30,9 +30,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       # Native assets (cnativeapi) build against GTK 3, X11 and Xi on Linux.
+      # The linked screen host (native/screen-host-linux): MIT (libva, libdrm,
+      # libei, xkbcommon), MIT/LGPL-2.1 (PipeWire), LGPL-2.1 (GLib),
+      # BSD-2-Clause (OpenH264), libpng's license. No GPL library.
       - name: Linux desktop build dependencies
         working-directory: .
-        run: sudo apt-get update -q && sudo apt-get install -y -q pkg-config libgtk-3-dev libx11-dev libxi-dev ninja-build clang cmake xvfb dbus-x11 python3-dbus python3-gi
+        run: >-
+          sudo apt-get update -q && sudo apt-get install -y -q pkg-config libgtk-3-dev libx11-dev libxi-dev
+          ninja-build clang cmake xvfb dbus-x11 python3-dbus python3-gi
+          libpipewire-0.3-dev libva-dev libdrm-dev libopenh264-dev libglib2.0-dev libei-dev libxkbcommon-dev libpng-dev
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -46,5 +52,11 @@ jobs:
       # temporary state dir under Xvfb, with a StatusNotifierWatcher on the
       # session bus: it must keep running and register a tray item with an icon
       # and a menu.
-      - name: Smoke run (tray, no Hook)
+      - name: Smoke run (tray, no Hook, the screen host's status)
         run: sh tool/linux_smoke.sh build/linux/x64/release/bundle/shinphony_hook_app
+      # The release zip's checks on the real bundle (layout, x86-64, no GPL
+      # codec library through ldd) and the packer's own tests.
+      - name: Release zip (linux-amd64)
+        run: |
+          python3 tool/test_package_linux.py
+          sh tool/package_linux.sh build/linux/x64/release/bundle "$RUNNER_TEMP/shinphony-hook-app-linux-amd64.zip"
