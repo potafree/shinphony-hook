@@ -1,8 +1,8 @@
-//go:build !darwin && !windows
+//go:build !darwin && !windows && !linux
 
 package main
 
-// Linux and the other Unix targets have no Hook App host yet: the CLI answers
+// The other Unix targets (BSDs) have no Hook App host: the CLI answers
 // not-installed and never starts anything.
 
 func screenHostAppPath() (string, bool) { return "", false }
