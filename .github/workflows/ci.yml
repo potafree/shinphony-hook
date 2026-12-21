@@ -152,7 +152,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/screen-host-windows"
           cp "$HOST_BUILD"/Release/screen_host_run.exe "$HOST_BUILD"/Release/screen_host_bench.exe \
-             "$HOST_BUILD"/Release/screen_host_probe.exe "$CORE_BUILD"/Release/screen_e2e_probe.exe \
+             "$HOST_BUILD"/Release/screen_host_probe.exe "$HOST_BUILD"/Release/e2e_target.exe \
+             "$CORE_BUILD"/Release/screen_e2e_probe.exe \
              "$RUNNER_TEMP/screen-host-windows/"
           ls -l "$RUNNER_TEMP/screen-host-windows"
       - uses: actions/upload-artifact@v4

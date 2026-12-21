@@ -74,6 +74,13 @@ if(WIN32)
   add_executable(screen_host_probe tools/probe.cpp)
   target_link_libraries(screen_host_probe PRIVATE screen_host_win)
 
+  # The end-to-end target window (Win32/GDI only) and its --help check. A
+  # console-subsystem program so --help prints; it frees the console on start.
+  add_executable(e2e_target tools/e2e_target.cpp tools/e2e_record.cpp)
+  target_link_libraries(e2e_target PRIVATE user32 gdi32 winmm)
+  add_test(NAME e2e_target_help COMMAND e2e_target --help)
+  set_tests_properties(e2e_target_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: e2e_target --work-dir")
+
   target_sources(screen_host_tests PRIVATE tests/test_ticket_watcher_win.cpp tests/test_input_win.cpp tests/test_server_win.cpp tests/test_cursor.cpp
     tests/test_host_win.cpp tests/test_convert_win.cpp)
   target_link_libraries(screen_host_tests PRIVATE screen_host_win advapi32)
