@@ -212,6 +212,7 @@ std::unique_ptr<PortalSession> PortalSession::Open(const PortalOptions& o, Porta
   const uint32_t rdVersion = im.U32Property(kRemoteDesktop, "version", 0);
   const uint32_t scVersion = im.U32Property(kScreenCast, "version", 0);
   if (rdVersion == 0 || scVersion == 0) return fail(PortalResult::kUnavailable, "no RemoteDesktop or ScreenCast portal");
+  s->remoteDesktopVersion_ = rdVersion;
   const int stepMs = o.interactive ? 30000 : o.nonInteractiveTimeoutMs;
   bool timedOut = false;
   uint32_t response = 0;
@@ -312,6 +313,8 @@ std::unique_ptr<PortalSession> PortalSession::Open(const PortalOptions& o, Porta
         ps.nodeId = node;
         g_variant_lookup(props, "position", "(ii)", &ps.x, &ps.y);
         g_variant_lookup(props, "size", "(ii)", &ps.width, &ps.height);
+        const gchar* mapping = nullptr;
+        if (g_variant_lookup(props, "mapping_id", "&s", &mapping) && mapping) ps.mappingId = mapping;
         s->streams_.push_back(ps);
         g_variant_unref(props);
       }
@@ -347,6 +350,41 @@ void PortalSession::Close() {
   if (pipewireFd_ >= 0) close(pipewireFd_);
   pipewireFd_ = -1;
   if (impl_) impl_->CloseSession();
+}
+
+GDBusConnection* PortalSession::connection() const { return impl_ ? impl_->bus : nullptr; }
+
+const std::string& PortalSession::handle() const {
+  static const std::string none;
+  return impl_ ? impl_->session : none;
+}
+
+int PortalSession::ConnectToEIS(std::string* error) {
+  if (!impl_ || !impl_->bus || impl_->session.empty() || impl_->closed) {
+    if (error) *error = "no portal session";
+    return -1;
+  }
+  if (remoteDesktopVersion_ < 2) {
+    if (error) *error = "RemoteDesktop v" + std::to_string(remoteDesktopVersion_) + " has no ConnectToEIS";
+    return -1;
+  }
+  GUnixFDList* fds = nullptr;
+  GError* e = nullptr;
+  GVariant* r = g_dbus_connection_call_with_unix_fd_list_sync(
+      impl_->bus, kBusName, kObject, kRemoteDesktop, "ConnectToEIS",
+      g_variant_new("(o@a{sv})", impl_->session.c_str(), g_variant_new_array(G_VARIANT_TYPE("{sv}"), nullptr, 0)),
+      G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &fds, nullptr, &e);
+  if (!r) {
+    if (error) *error = "ConnectToEIS: " + ErrorText(e);
+    return -1;
+  }
+  gint32 index = -1;
+  g_variant_get(r, "(h)", &index);
+  g_variant_unref(r);
+  const int fd = fds ? g_unix_fd_list_get(fds, index, nullptr) : -1;
+  if (fds) g_object_unref(fds);
+  if (fd < 0 && error) *error = "ConnectToEIS: no descriptor";
+  return fd;
 }
 
 int PortalSession::TakePipeWireFd() {

@@ -21,7 +21,7 @@ endif()
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SHS_DEPS REQUIRED IMPORTED_TARGET
-  libpipewire-0.3 libva libva-drm libdrm openh264 gio-2.0 gio-unix-2.0)
+  libpipewire-0.3 libva libva-drm libdrm openh264 gio-2.0 gio-unix-2.0 xkbcommon libpng libei-1.0)
 
 set(SCREEN_HOST_LINUX_WARNINGS -Wall -Wextra)
 
@@ -37,6 +37,13 @@ add_library(screen_host_linux STATIC
   src/encoder_openh264.cpp
   src/encoder_vaapi.cpp
   src/portal_token.cpp
+  src/keymap_linux.cpp
+  src/text_linux.cpp
+  src/cursor_linux.cpp
+  src/clipboard_linux.cpp
+  src/desktop_state_linux.cpp
+  src/input_linux.cpp
+  src/eis_linux.cpp
   src/portal_linux.cpp
   src/capture_pipewire.cpp
   src/pipeline_linux.cpp
@@ -60,8 +67,27 @@ if(SCREEN_HOST_BUILD_TOOLS)
     tests/test_encoder_openh264.cpp
     tests/test_encoder_vaapi.cpp
     tests/test_host_linux.cpp
+    tests/test_keymap_linux.cpp
+    tests/test_text_linux.cpp
+    tests/test_cursor_linux.cpp
+    tests/test_clipboard_linux.cpp
+    tests/fake_bus.cpp
+    tests/test_desktop_state_linux.cpp
+    tests/test_input_linux.cpp
+    tests/test_host_input_linux.cpp
+    tests/test_e2e_record.cpp
+    tools/e2e_record.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
+  # libeis (MIT) plays the compositor's EIS server for the libei backend's
+  # test; without it that test is not built.
+  pkg_check_modules(SHS_EIS_SERVER IMPORTED_TARGET libeis-1.0)
+  if(SHS_EIS_SERVER_FOUND)
+    target_sources(screen_host_linux_tests PRIVATE tests/test_eis_linux.cpp)
+    target_link_libraries(screen_host_linux_tests PRIVATE PkgConfig::SHS_EIS_SERVER)
+  else()
+    message(STATUS "libeis-1.0 not found: the libei backend test is not built")
+  endif()
   # The OpenH264 decoder checks what the encoders wrote.
   target_link_libraries(screen_host_linux_tests PRIVATE screen_host_linux screen_e2e_probe_lib PkgConfig::SHS_DEPS)
   target_compile_options(screen_host_linux_tests PRIVATE ${SCREEN_HOST_LINUX_WARNINGS})
@@ -81,4 +107,16 @@ if(SCREEN_HOST_BUILD_TOOLS)
   set_tests_properties(screen_host_bench_openh264 PROPERTIES PASS_REGULAR_EXPRESSION "\"ok\":true")
   add_test(NAME screen_host_run_help COMMAND screen_host_run --help)
   set_tests_properties(screen_host_run_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: screen_host_run")
+
+  # The end-to-end target window (GTK 3, LGPL, dynamic; a test aid only).
+  pkg_check_modules(SHS_GTK3 IMPORTED_TARGET gtk+-3.0)
+  if(SHS_GTK3_FOUND)
+    add_executable(e2e_target tools/e2e_target.cpp tools/e2e_record.cpp)
+    target_link_libraries(e2e_target PRIVATE PkgConfig::SHS_GTK3)
+    target_compile_options(e2e_target PRIVATE ${SCREEN_HOST_LINUX_WARNINGS})
+    add_test(NAME e2e_target_help COMMAND e2e_target --help)
+    set_tests_properties(e2e_target_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: e2e_target --work-dir")
+  else()
+    message(STATUS "gtk+-3.0 not found: the end-to-end target is not built")
+  endif()
 endif()

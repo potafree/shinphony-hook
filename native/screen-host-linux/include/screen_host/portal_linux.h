@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+typedef struct _GDBusConnection GDBusConnection;
+
 namespace shs {
 
 // portal-token.json: {"v":1,"restoreToken":"<token>"}.
@@ -37,6 +39,7 @@ bool ValidPortalToken(const std::string& token);
 struct PortalStream {
   uint32_t nodeId = 0;
   int x = 0, y = 0, width = 0, height = 0;  // logical position and size, when given
+  std::string mappingId;  // RemoteDesktop v2: matches the EIS device region
 };
 
 enum class PortalResult {
@@ -73,6 +76,13 @@ class PortalSession {
   uint32_t devices() const { return devices_; }  // granted input devices (bitmask)
   bool cursorMetadata() const { return cursorMetadata_; }
   bool clipboard() const { return clipboard_; }
+  uint32_t remoteDesktopVersion() const { return remoteDesktopVersion_; }
+  // The session bus connection and the session's object path (input and
+  // clipboard calls on it).
+  GDBusConnection* connection() const;
+  const std::string& handle() const;
+  // RemoteDesktop.ConnectToEIS (v2): an fd for libei, or -1 with why.
+  int ConnectToEIS(std::string* error);
   // Ends the session (also on destruction).
   void Close();
 
@@ -81,7 +91,7 @@ class PortalSession {
   struct Impl;
   std::unique_ptr<Impl> impl_;
   std::vector<PortalStream> streams_;
-  uint32_t devices_ = 0;
+  uint32_t devices_ = 0, remoteDesktopVersion_ = 0;
   bool cursorMetadata_ = false, clipboard_ = false;
   int pipewireFd_ = -1;
 };

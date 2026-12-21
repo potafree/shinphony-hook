@@ -23,6 +23,7 @@ shs::ScreenHost::Options HostOptions(const std::string& dir, bool synthetic) {
   o.server.firstPort = 47390;
   o.server.lastPort = 47399;
   o.encoder = shs::EncoderKind::kOpenH264;
+  o.desktop = [] { return std::string("active"); };  // not the machine's own logind
   if (synthetic) {
     o.syntheticWidth = 640;
     o.syntheticHeight = 360;

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "screen_host/cursor_linux.h"
 #include "screen_host/picture.h"
 #include "screen_host/video_math.h"
 
@@ -21,7 +22,13 @@ struct FrameInfo {
   bool cursorUpdated = false;
   bool cursorVisible = false;
   int cursorX = 0, cursorY = 0;  // in picture pixels
+  // A new pointer shape (SPA_META_Cursor bitmap), hot spot in its pixels.
+  bool cursorShapeUpdated = false;
+  CursorBitmap cursorShape;
+  int cursorHotX = 0, cursorHotY = 0;
 };
+
+class PortalSession;
 
 class FrameSource {
  public:
@@ -40,6 +47,12 @@ class FrameSource {
   virtual int height() const = 0;
   // The stream ended (the portal session was closed, the compositor went).
   virtual bool ended() const { return false; }
+  // The pointer is drawn into the picture (the portal had no cursor
+  // metadata mode): no Cursor messages, or the client would draw it twice.
+  virtual bool cursorEmbedded() const { return false; }
+  // The portal session behind the stream (input goes there); none for a
+  // synthetic pattern.
+  virtual std::shared_ptr<PortalSession> portal() const { return nullptr; }
 };
 
 enum class SyntheticAnimation { kNone, kBox, kFull };

@@ -14,9 +14,11 @@
 #include <thread>
 #include <vector>
 
+#include "screen_host/desktop_state_linux.h"
 #include "screen_host/encoder.h"
 #include "screen_host/frame_source.h"
 #include "screen_host/nal.h"
+#include "screen_host/pipeline_linux.h"
 #include "screen_host/portal_linux.h"
 #include "screen_host/server_config.h"
 #include "screen_host/session_deps.h"
@@ -53,11 +55,19 @@ class ScreenHost {
     ServerConfig server;
     CodecPreference codec = CodecPreference::kAuto;
     EncoderKind encoder = EncoderKind::kAuto;
-    // "active" or "locked" (the session lock comes with the input work).
-    std::function<std::string()> desktop = [] { return std::string("active"); };
+    // "active" or "locked". Empty: DesktopMonitor (logind's LockedHint and
+    // the screen saver), or always active with synthetic or test frames
+    // unless watchDesktop.
+    std::function<std::string()> desktop;
+    bool watchDesktop = false;
+    DesktopMonitor::Options desktopWatch;  // the buses (tests)
     // Frames from a synthetic pattern instead of the portal (tests, CI,
     // headless checks); width 0 = the portal.
     int syntheticWidth = 0, syntheticHeight = 0, syntheticFps = 60;
+    // Frames from here instead (tests); empty: synthetic or the portal.
+    SourceFactory sources;
+    // The session's input; empty: the portal's.
+    InputConnectorFactory input;
     // Per session pipeline and input; empty = the Linux ones.
     SessionDepsFactory sessionDeps;
   };
@@ -89,6 +99,8 @@ class ScreenHost {
   bool Granted();
   void WriteStatus();
   void MonitorLoop();
+  // "active" or "locked" now (the option, else the monitor).
+  std::string CurrentDesktop();
 
   Options options_;
   TokenGate gate_;
@@ -96,6 +108,8 @@ class ScreenHost {
   std::unique_ptr<ScreenServer> server_;
   std::atomic<bool> enabled_{false};
   std::atomic<bool> session_{false};
+  std::atomic<bool> inputBlocked_{false};  // the running session's input is blocked
+  std::unique_ptr<DesktopMonitor> desktopMonitor_;
   std::mutex mu_;
   std::string desktop_ = "active";
   std::string lastStatus_;

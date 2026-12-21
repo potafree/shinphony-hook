@@ -574,6 +574,34 @@ TEST(SessionCursor) {
                                        static_cast<uint8_t>(id >> 8), static_cast<uint8_t>(id)}));
 }
 
+TEST(SessionHostClipboardGoesToTheClient) {
+  Rig r;
+  r.session.Begin(Hello(), shs::DesktopState::kActive, 0);
+  r.out.clear();
+  const std::string text = "copied on the host \xE4\xBD\xA0";
+  r.session.OnHostClipboard(text);
+  CHECK(r.out.size() == 1 && r.out[0].type == 0x84);
+  CHECK(!r.out.empty() && r.out[0].payload == Bytes(text.begin(), text.end()));
+  // Nothing empty, malformed or larger than the limit.
+  r.session.OnHostClipboard("");
+  r.session.OnHostClipboard("\xC3\x28");
+  r.session.OnHostClipboard(std::string(shs::Session::kMaxHostClipboardBytes + 1, 'x'));
+  CHECK(r.out.size() == 1);
+  r.session.OnHostClipboard(std::string(shs::Session::kMaxHostClipboardBytes, 'x'));
+  CHECK(r.Count(0x84) == 2);
+  // Paused: still sent (it is not video).
+  r.session.OnMessage(p::Pause{}, 1);
+  r.out.clear();
+  r.session.OnHostClipboard("while paused");
+  CHECK(r.Count(0x84) == 1);
+  r.session.OnMessage(p::Resume{}, 2);
+  // Not while the desktop is locked: nothing leaves a locked desktop.
+  r.session.OnDesktop(shs::DesktopState::kLocked, 10);
+  r.out.clear();
+  r.session.OnHostClipboard("from the lock screen");
+  CHECK(r.Count(0x84) == 0);
+}
+
 TEST(DesktopStateFromSessionAndInputDesktop) {
   // Windows 11 keeps Desktop Duplication alive on the lock screen: the WTS
   // lock state decides, then whether the input desktop is the user's.
