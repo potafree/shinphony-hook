@@ -36,6 +36,8 @@ class Socket {
   bool SendAll(const uint8_t* data, size_t size);
   // > 0 bytes read, 0 the peer closed, -1 nothing within the timeout, -2 error.
   int Recv(uint8_t* data, size_t size, int timeoutMs);
+  // No more sends (FIN); receiving still works.
+  void ShutdownSend();
   void Close();
 
  private:

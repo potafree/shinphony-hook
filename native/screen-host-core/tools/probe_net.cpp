@@ -168,6 +168,14 @@ int Socket::Recv(uint8_t* data, size_t size, int timeoutMs) {
   return n < 0 ? -2 : n;
 }
 
+void Socket::ShutdownSend() {
+#ifdef _WIN32
+  if (open_) shutdown(static_cast<SOCKET>(h_), SD_SEND);
+#else
+  if (open_) shutdown(h_, SHUT_WR);
+#endif
+}
+
 void Socket::Close() {
   if (open_) CloseHandle_(h_);
   open_ = false;

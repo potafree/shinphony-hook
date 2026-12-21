@@ -83,7 +83,18 @@ void MockHost::Serve() {
             m);
         if (bye) break;
       }
-      if (bye) break;
+      if (bye) {
+        // Like a host: FIN after Bye, then read until the peer closes. Closing
+        // with unread data would reset the connection, and Windows then drops
+        // the Bye before the probe reads it.
+        s.ShutdownSend();
+        const int64_t until = shs::probe::NowMicros() + 2'000'000;
+        while (shs::probe::NowMicros() < until) {
+          const int r = s.Recv(buf, sizeof buf, 50);
+          if (r == 0 || r == -2) break;
+        }
+        break;
+      }
     }
     const int64_t now = shs::probe::NowMicros();
     if (!authed) continue;
