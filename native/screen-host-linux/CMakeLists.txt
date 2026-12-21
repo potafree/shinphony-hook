@@ -38,6 +38,7 @@ add_library(screen_host_linux STATIC
   src/encoder_vaapi.cpp
   src/portal_token.cpp
   src/portal_linux.cpp
+  src/host_linux.cpp
 )
 target_include_directories(screen_host_linux PUBLIC include)
 target_link_libraries(screen_host_linux PUBLIC screen_host_core Threads::Threads PRIVATE PkgConfig::SHS_DEPS)
@@ -56,6 +57,7 @@ if(SCREEN_HOST_BUILD_TOOLS)
     tests/test_color.cpp
     tests/test_encoder_openh264.cpp
     tests/test_encoder_vaapi.cpp
+    tests/test_host_linux.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
   # The OpenH264 decoder checks what the encoders wrote.
