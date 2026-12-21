@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "check.h"
+#include "fake_bus.h"
 #include "screen_host/clipboard_linux.h"
 
 namespace {
@@ -133,4 +134,17 @@ TEST(ClipboardAppCopyDuringAPasteIsWhatComesBack) {
   r.core.Poll(1'000'000);
   CHECK(r.core.Offer() == "copied meanwhile");
   CHECK((r.toClient == std::vector<std::string>{"before", "copied meanwhile"}));
+}
+
+TEST(PortalClipboardStopsRightAfterItStarted) {
+  // Its signal thread must end even when it never ran an iteration yet (a
+  // GMainLoop quit before run would be lost and the destructor would hang).
+  shs_test::PrivateBus bus;
+  if (bus.address().empty()) return;
+  shs_test::FakeService portal(bus.address(), {"org.freedesktop.portal.Desktop"});
+  CHECK(portal.ok());
+  for (int i = 0; i < 20; ++i) {
+    auto c = shs::PortalClipboard::Start(portal.connection(), "/org/freedesktop/portal/desktop/session/1_2/t", nullptr);
+    CHECK(c != nullptr);
+  }
 }

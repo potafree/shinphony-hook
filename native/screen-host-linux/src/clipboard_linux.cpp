@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 
@@ -193,7 +194,7 @@ struct PortalClipboard::Impl {
   GDBusConnection* bus = nullptr;
   std::string session;
   GMainContext* context = nullptr;
-  GMainLoop* loop = nullptr;
+  std::atomic<bool> stop{false};
   std::thread thread;
   guint ownerSub = 0, transferSub = 0;
   std::unique_ptr<ClipboardCore> core;
@@ -201,13 +202,14 @@ struct PortalClipboard::Impl {
   std::condition_variable servedCv;
 
   ~Impl() {
-    if (loop) {
-      g_main_loop_quit(loop);
-      if (thread.joinable()) thread.join();
+    if (thread.joinable()) {
+      // A quit before the loop ran would be lost: a flag and a wakeup.
+      stop = true;
+      g_main_context_wakeup(context);
+      thread.join();
     }
     if (ownerSub) g_dbus_connection_signal_unsubscribe(bus, ownerSub);
     if (transferSub) g_dbus_connection_signal_unsubscribe(bus, transferSub);
-    if (loop) g_main_loop_unref(loop);
     if (context) g_main_context_unref(context);
     if (bus) g_object_unref(bus);
   }
@@ -324,7 +326,6 @@ std::unique_ptr<PortalClipboard> PortalClipboard::Start(GDBusConnection* bus, co
   Impl* raw = &im;
   im.core = std::make_unique<ClipboardCore>([raw] { raw->Own(); }, std::move(toClient));
   im.context = g_main_context_new();
-  im.loop = g_main_loop_new(im.context, FALSE);
   // Signals are delivered in the thread-default context at subscription.
   g_main_context_push_thread_default(im.context);
   im.ownerSub = g_dbus_connection_signal_subscribe(bus, kBusName, kClipboard, "SelectionOwnerChanged", kObject,
@@ -338,7 +339,7 @@ std::unique_ptr<PortalClipboard> PortalClipboard::Start(GDBusConnection* bus, co
   g_source_unref(timer);
   im.thread = std::thread([raw] {
     g_main_context_push_thread_default(raw->context);
-    g_main_loop_run(raw->loop);
+    while (!raw->stop) g_main_context_iteration(raw->context, TRUE);
     g_main_context_pop_thread_default(raw->context);
   });
   return c;
