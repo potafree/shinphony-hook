@@ -66,4 +66,19 @@ if(SCREEN_HOST_BUILD_TOOLS)
   target_link_libraries(screen_host_linux_tests PRIVATE screen_host_linux screen_e2e_probe_lib PkgConfig::SHS_DEPS)
   target_compile_options(screen_host_linux_tests PRIVATE ${SCREEN_HOST_LINUX_WARNINGS})
   add_test(NAME screen_host_linux_tests COMMAND screen_host_linux_tests)
+
+  add_executable(screen_host_bench bench/screen_host_bench.cpp)
+  target_link_libraries(screen_host_bench PRIVATE screen_host_linux)
+  target_compile_options(screen_host_bench PRIVATE ${SCREEN_HOST_LINUX_WARNINGS})
+
+  add_executable(screen_host_run tools/screen_host_run.cpp)
+  target_link_libraries(screen_host_run PRIVATE screen_host_linux)
+  target_compile_options(screen_host_run PRIVATE ${SCREEN_HOST_LINUX_WARNINGS})
+
+  # The tools' command lines, and the software encoder end to end.
+  add_test(NAME screen_host_bench_openh264
+    COMMAND screen_host_bench --synthetic 640x360 --fps 30 --seconds 1 --encoder openh264)
+  set_tests_properties(screen_host_bench_openh264 PROPERTIES PASS_REGULAR_EXPRESSION "\"ok\":true")
+  add_test(NAME screen_host_run_help COMMAND screen_host_run --help)
+  set_tests_properties(screen_host_run_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: screen_host_run")
 endif()
