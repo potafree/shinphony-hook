@@ -9,6 +9,7 @@
 // host. Run it in the signed-in console session (tool/run_interactive.ps1).
 #include <windows.h>
 #include <windowsx.h>
+#include <mmsystem.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -423,6 +424,19 @@ void Intercept(App* app, const MSG& m) {
   }
 }
 
+// "WxH" with both parts whole numbers.
+bool ParseSize(const std::string& s, int* w, int* h) {
+  char* end = nullptr;
+  const long a = std::strtol(s.c_str(), &end, 10);
+  if (end == s.c_str() || *end != 'x') return false;
+  const char* rest = end + 1;
+  const long b = std::strtol(rest, &end, 10);
+  if (end == rest || *end != '\0') return false;
+  *w = static_cast<int>(a);
+  *h = static_cast<int>(b);
+  return true;
+}
+
 std::string WideArg(const wchar_t* w) { return ToUtf8(w, static_cast<int>(std::wcslen(w))); }
 
 }  // namespace
@@ -440,7 +454,7 @@ int wmain(int argc, wchar_t** argv) {
     if (a == "--work-dir" && i + 1 < argc) {
       workDir = WideArg(argv[++i]);
     } else if (a == "--windowed" && i + 1 < argc) {
-      if (std::sscanf(WideArg(argv[++i]).c_str(), "%dx%d", &winW, &winH) != 2 || winW < 320 || winH < 240) {
+      if (!ParseSize(WideArg(argv[++i]), &winW, &winH) || winW < 320 || winH < 240) {
         std::fputs(kUsage, stderr);
         return 2;
       }
