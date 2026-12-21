@@ -74,6 +74,7 @@ if(SCREEN_HOST_BUILD_TOOLS)
     tests/fake_bus.cpp
     tests/test_desktop_state_linux.cpp
     tests/test_input_linux.cpp
+    tests/test_host_input_linux.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
   # libeis (MIT) plays the compositor's EIS server for the libei backend's

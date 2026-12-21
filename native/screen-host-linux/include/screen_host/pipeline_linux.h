@@ -1,8 +1,9 @@
 // The Linux video pipeline for a session: a frame source (the portal's
 // PipeWire screen cast, or a synthetic pattern) -> VA-API (or OpenH264) on
 // its own capture thread, with regions, refine and the session's rate
-// admission, as on the Windows host. Input is a no-op sink for now (libei
-// and the portal's Notify* methods come with the input work).
+// admission, as on the Windows host; the pointer's position and shape
+// (Cursor, CursorImage), and the desktop's lock state. The session's input
+// (input_linux.h) goes to the portal session the pipeline captures from.
 #pragma once
 
 #include <atomic>
@@ -13,7 +14,9 @@
 #include <thread>
 
 #include "screen_host/encoder.h"
+#include "screen_host/cursor_linux.h"
 #include "screen_host/frame_source.h"
+#include "screen_host/input_linux.h"
 #include "screen_host/portal_linux.h"
 #include "screen_host/session.h"
 #include "screen_host/session_deps.h"
@@ -96,18 +99,24 @@ class LinuxPipeline : public VideoPipeline {
   int cursorX_ = -1, cursorY_ = -1;
 };
 
-// Input arrives in PR-B3 (libei / RemoteDesktop Notify*): until then the
-// session's input is dropped.
-class NullInputSink : public InputSink {
- public:
-  void Pointer(int, int, uint8_t) override {}
-  void Scroll(int, int, int, int) override {}
-  void Key(uint32_t, bool) override {}
-  void Text(const std::string&) override {}
-  void Clipboard(const std::string&) override {}
-  void ReleaseAll() override {}
+// Makes a session's input connector; toClient: the host clipboard's way to
+// the client (Clipboard 0x84).
+using InputConnectorFactory = std::function<InputConnector(std::function<void(std::string)> toClient)>;
+
+struct LinuxSessionOptions {
+  SourceFactory sources;
+  EncoderKind encoder = EncoderKind::kAuto;
+  CodecPreference codec = CodecPreference::kAuto;
+  // The desktop now; polled every 250 ms (DesktopState on change, nothing
+  // encoded while locked). Empty: always active.
+  std::function<DesktopState()> desktop;
+  // Empty: the portal's (libei, else Notify*; the portal clipboard).
+  InputConnectorFactory input;
+  // InputBlocked changes, for the host's status.
+  std::function<void(bool)> inputBlocked;
 };
 
+SessionDepsFactory LinuxSessionDeps(LinuxSessionOptions options);
 SessionDepsFactory LinuxSessionDeps(SourceFactory sources, EncoderKind encoder = EncoderKind::kAuto,
                                     CodecPreference codec = CodecPreference::kAuto);
 

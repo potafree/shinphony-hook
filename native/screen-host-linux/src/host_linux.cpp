@@ -73,7 +73,7 @@ ScreenHost::~ScreenHost() { Stop(); }
 
 bool ScreenHost::Start(bool enabled) {
   if (watcher_) return true;
-  desktop_ = options_.desktop();
+  desktop_ = options_.desktop ? options_.desktop() : "active";
   Apply(enabled, false);
   watcher_ = std::make_unique<TicketWatcher>(options_.stateDir, [this](const Ticket& t) { return OnTicket(t); });
   if (!watcher_->Start()) {
@@ -171,7 +171,7 @@ std::optional<TicketAck> ScreenHost::OnTicket(const Ticket& ticket) {
   }
   std::lock_guard<std::mutex> lock(mu_);
   if (!enabled_ || !server_) return TicketAck::kHostOff;
-  if (options_.desktop() != "active") return TicketAck::kLocked;
+  if (desktop_ != "active") return TicketAck::kLocked;
   gate_.ArmToken(ticket.token, NowMicros());
   return TicketAck::kOk;
 }
@@ -188,7 +188,7 @@ PortalResult ScreenHost::RequestGrant(const std::string& parentWindow, std::stri
 void ScreenHost::Refresh() {
   {
     std::lock_guard<std::mutex> lock(mu_);
-    desktop_ = options_.desktop();
+    desktop_ = options_.desktop ? options_.desktop() : "active";
   }
   WriteStatus();
 }

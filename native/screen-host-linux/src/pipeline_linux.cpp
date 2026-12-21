@@ -324,11 +324,33 @@ void LinuxPipeline::Loop() {
   }
 }
 
-SessionDepsFactory LinuxSessionDeps(SourceFactory sources, EncoderKind encoder, CodecPreference codec) {
-  return [sources, encoder, codec](const PipelineEvents& events) {
-    auto video = std::make_unique<LinuxPipeline>(events, sources, encoder, codec);
-    return SessionDeps{std::move(video), std::make_unique<NullInputSink>()};
+namespace {
+
+class DroppedInput : public InputSink {
+ public:
+  void Pointer(int, int, uint8_t) override {}
+  void Scroll(int, int, int, int) override {}
+  void Key(uint32_t, bool) override {}
+  void Text(const std::string&) override {}
+  void Clipboard(const std::string&) override {}
+  void ReleaseAll() override {}
+};
+
+}  // namespace
+
+SessionDepsFactory LinuxSessionDeps(LinuxSessionOptions o) {
+  return [o](const PipelineEvents& events) {
+    auto video = std::make_unique<LinuxPipeline>(events, o.sources, o.encoder, o.codec);
+    return SessionDeps{std::move(video), std::make_unique<DroppedInput>()};
   };
+}
+
+SessionDepsFactory LinuxSessionDeps(SourceFactory sources, EncoderKind encoder, CodecPreference codec) {
+  LinuxSessionOptions o;
+  o.sources = std::move(sources);
+  o.encoder = encoder;
+  o.codec = codec;
+  return LinuxSessionDeps(std::move(o));
 }
 
 }  // namespace shs
