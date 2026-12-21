@@ -31,7 +31,7 @@ std::vector<p::ClientMessage> FeedAll(const Bytes& b, p::ReadStatus* status, siz
 TEST(ProtocolHelloDecodes) {
   const std::string token(64, 'a');
   Bytes payload = {0, 1, 0, 64};
-  payload.insert(payload.end(), token.size(), 'a');  // the token (a range insert trips GCC 15's -Warray-bounds)
+  payload.insert(payload.end(), token.begin(), token.end());
   payload.insert(payload.end(), {0x07, 0x80, 0x04, 0x38});
   p::ReadStatus st;
   auto msgs = FeedAll(Frame(0x01, payload), &st);
