@@ -21,7 +21,7 @@ endif()
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SHS_DEPS REQUIRED IMPORTED_TARGET
-  libpipewire-0.3 libva libva-drm libdrm openh264 gio-2.0 gio-unix-2.0 xkbcommon libpng)
+  libpipewire-0.3 libva libva-drm libdrm openh264 gio-2.0 gio-unix-2.0 xkbcommon libpng libei-1.0)
 
 set(SCREEN_HOST_LINUX_WARNINGS -Wall -Wextra)
 
@@ -42,6 +42,8 @@ add_library(screen_host_linux STATIC
   src/cursor_linux.cpp
   src/clipboard_linux.cpp
   src/desktop_state_linux.cpp
+  src/input_linux.cpp
+  src/eis_linux.cpp
   src/portal_linux.cpp
   src/capture_pipewire.cpp
   src/pipeline_linux.cpp
@@ -71,8 +73,18 @@ if(SCREEN_HOST_BUILD_TOOLS)
     tests/test_clipboard_linux.cpp
     tests/fake_bus.cpp
     tests/test_desktop_state_linux.cpp
+    tests/test_input_linux.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
+  # libeis (MIT) plays the compositor's EIS server for the libei backend's
+  # test; without it that test is not built.
+  pkg_check_modules(SHS_EIS_SERVER IMPORTED_TARGET libeis-1.0)
+  if(SHS_EIS_SERVER_FOUND)
+    target_sources(screen_host_linux_tests PRIVATE tests/test_eis_linux.cpp)
+    target_link_libraries(screen_host_linux_tests PRIVATE PkgConfig::SHS_EIS_SERVER)
+  else()
+    message(STATUS "libeis-1.0 not found: the libei backend test is not built")
+  endif()
   # The OpenH264 decoder checks what the encoders wrote.
   target_link_libraries(screen_host_linux_tests PRIVATE screen_host_linux screen_e2e_probe_lib PkgConfig::SHS_DEPS)
   target_compile_options(screen_host_linux_tests PRIVATE ${SCREEN_HOST_LINUX_WARNINGS})
