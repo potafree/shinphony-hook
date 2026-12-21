@@ -68,6 +68,10 @@ as `hook-app\shinphony_hook_app.exe` next to the CLI with a
 `shinphony-hook --state-dir <folder> screen arm --json` with a token on
 stdin, then `screen_host_probe --state-dir <folder> --token <token>`.
 
+`screen_e2e_probe` (`native/screen-host-core`) is the same kind of client
+for every host: it takes the token on stdin and the port, and reports frame
+rate, capture->arrived latency, bit rate and frame gaps.
+
 ## Build (on Windows, Visual Studio 2022 or later with C++ tools, CMake, Ninja)
 
 ```
