@@ -3,6 +3,9 @@
 #   test   - go vet and the short test suite (race detector on)
 #   build  - the six release targets with the release flags (tool/bundle.sh)
 #   corpora - the generated scenario corpora and recorded lab runs (slow, no race)
+#   screen-core-linux   - native/screen-host-core (C++20, GCC): core tests, screen_e2e_probe
+#   screen-host-windows - the same with MSVC, then native/screen-host-windows: its
+#                         tests and the host, bench and probe tools as an artifact
 name: CI
 
 on:
@@ -91,6 +94,70 @@ jobs:
         run: bash tool/bundle.sh "$RUNNER_TEMP/bundle"
       - name: Manifest
         run: cat "$RUNNER_TEMP/bundle/manifest.json"
+
+  screen-core-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BUILD: build/core
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure (GCC, C++20, warnings are errors)
+        run: >-
+          cmake -S native/screen-host-core -B "$BUILD"
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build "$BUILD" --parallel
+      - name: screen_host_core_tests and the probe's command line
+        run: ctest --test-dir "$BUILD" --output-on-failure
+      - name: screen_e2e_probe with nothing listening
+        run: |
+          set +e
+          out=$(echo token | "$BUILD/screen_e2e_probe" --port 47399 --token-stdin --seconds 1)
+          code=$?
+          set -e
+          echo "$out"
+          [[ $code == 1 && "$out" == '{"ok":false,"step":"connect"'* ]]
+
+  screen-host-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CORE_BUILD: build/core
+      HOST_BUILD: build/host
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure the core (MSVC, C++20, warnings are errors)
+        run: cmake -S native/screen-host-core -B "$CORE_BUILD" -A x64 -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build the core
+        run: cmake --build "$CORE_BUILD" --config Release --parallel
+      - name: screen_host_core_tests and the probe's command line
+        run: ctest --test-dir "$CORE_BUILD" -C Release --output-on-failure
+      - name: Configure the Windows host
+        run: cmake -S native/screen-host-windows -B "$HOST_BUILD" -A x64
+      - name: Build the Windows host, bench and tools
+        run: cmake --build "$HOST_BUILD" --config Release --parallel
+      # Capturing input sinks, temp folders and loopback ports; the encoder
+      # parts skip without a video device.
+      - name: screen_host_tests
+        run: ctest --test-dir "$HOST_BUILD" -C Release --output-on-failure
+      - name: Collect the tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/screen-host-windows"
+          cp "$HOST_BUILD"/Release/screen_host_run.exe "$HOST_BUILD"/Release/screen_host_bench.exe \
+             "$HOST_BUILD"/Release/screen_host_probe.exe "$CORE_BUILD"/Release/screen_e2e_probe.exe \
+             "$RUNNER_TEMP/screen-host-windows/"
+          ls -l "$RUNNER_TEMP/screen-host-windows"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-host-windows-tools
+          path: ${{ runner.temp }}/screen-host-windows
+          if-no-files-found: error
+          retention-days: 14
 
   corpora:
     # Slow (about ten minutes): on main and on demand, not on every branch push.
