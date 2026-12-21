@@ -6,10 +6,12 @@
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
+#include "screen_host_channel.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  ScreenHostChannel* screen_host;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -67,6 +69,12 @@ static void my_application_activate(GApplication* application) {
       project, self->dart_entrypoint_arguments);
 
   FlView* view = fl_view_new(project);
+  // The screen host's channel, before Dart runs (it asks at start).
+  if (self->screen_host == nullptr) {
+    self->screen_host = screen_host_channel_new(
+        fl_engine_get_binary_messenger(fl_view_get_engine(view)), window,
+        screen_host_state_dir(self->dart_entrypoint_arguments));
+  }
   GdkRGBA background_color;
   // Background defaults to black, override it here if necessary, e.g. #00000000
   // for transparent.
@@ -118,9 +126,9 @@ static void my_application_startup(GApplication* application) {
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
+  MyApplication* self = MY_APPLICATION(application);
+  // The screen host stops with the app (status.json says so).
+  g_clear_pointer(&self->screen_host, screen_host_channel_free);
 
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
@@ -128,6 +136,7 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  g_clear_pointer(&self->screen_host, screen_host_channel_free);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
@@ -141,7 +150,7 @@ static void my_application_class_init(MyApplicationClass* klass) {
   G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
 }
 
-static void my_application_init(MyApplication* self) {}
+static void my_application_init(MyApplication* self) { self->screen_host = nullptr; }
 
 MyApplication* my_application_new() {
   // Set the program name to the application ID, which helps various systems

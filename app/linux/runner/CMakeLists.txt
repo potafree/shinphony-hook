@@ -9,6 +9,7 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME}
   "main.cc"
   "my_application.cc"
+  "screen_host_channel.cc"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
 )
 
@@ -22,5 +23,12 @@ add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 # Add dependency libraries. Add any application-specific dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
+
+# The screen host (native/screen-host-linux), libraries only. Its headers
+# are C++20.
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../native/screen-host-linux"
+                 "${CMAKE_CURRENT_BINARY_DIR}/screen-host-linux")
+target_link_libraries(${BINARY_NAME} PRIVATE screen_host_linux)
+target_compile_features(${BINARY_NAME} PRIVATE cxx_std_20)
 
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
