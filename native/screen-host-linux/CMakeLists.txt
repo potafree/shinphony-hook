@@ -38,6 +38,8 @@ add_library(screen_host_linux STATIC
   src/encoder_vaapi.cpp
   src/portal_token.cpp
   src/portal_linux.cpp
+  src/capture_pipewire.cpp
+  src/pipeline_linux.cpp
   src/host_linux.cpp
 )
 target_include_directories(screen_host_linux PUBLIC include)
