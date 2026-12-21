@@ -169,13 +169,16 @@ jobs:
       BUILD: build/linux
     steps:
       - uses: actions/checkout@v5
-      # MIT (libva, libdrm), MIT/LGPL-2.1 (PipeWire), LGPL-2.1 (GLib),
-      # BSD-2-Clause (OpenH264). No GPL encoder.
+      # MIT (libva, libdrm, libei, xkbcommon), MIT/LGPL-2.1 (PipeWire),
+      # LGPL-2.1 (GLib), BSD-2-Clause (OpenH264), libpng's license. Tests
+      # only: libeis (MIT, the EIS server), dbus-daemon (a private bus),
+      # GTK 3 (LGPL-2.1, the end-to-end target). No GPL library.
       - name: Install the libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build pkg-config \
-            libpipewire-0.3-dev libva-dev libdrm-dev libopenh264-dev libglib2.0-dev
+            libpipewire-0.3-dev libva-dev libdrm-dev libopenh264-dev libglib2.0-dev \
+            libei-dev libeis-dev libxkbcommon-dev xkb-data libpng-dev libgtk-3-dev dbus-daemon
       - name: Configure (GCC, C++20, warnings are errors)
         run: >-
           cmake -S native/screen-host-linux -B "$BUILD" -GNinja
@@ -183,12 +186,12 @@ jobs:
           -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
         run: cmake --build "$BUILD" --parallel
-      - name: Tests, the OpenH264 bench and the tools' command line
+      - name: Tests, the OpenH264 bench and the tools' command lines
         run: ctest --test-dir "$BUILD" --output-on-failure
       - name: No GPL codec library is linked
         run: |
           status=0
-          for b in screen_host_run screen_host_bench screen_host_linux_tests; do
+          for b in screen_host_run screen_host_bench screen_host_linux_tests e2e_target; do
             ldd "$BUILD/$b"
             if ldd "$BUILD/$b" | grep -iE 'x264|x265|avcodec|avformat|swscale|gpl'; then
               echo "::error::$b links a GPL codec library"
