@@ -34,7 +34,9 @@ add_executable(screen_host_tests
   ${SCREEN_HOST_CORE_DIR}/tests/test_input.cpp
   ${SCREEN_HOST_CORE_DIR}/tests/test_rate.cpp
   ${SCREEN_HOST_CORE_DIR}/tests/test_session.cpp
-  ${SCREEN_HOST_CORE_DIR}/tests/test_region.cpp)
+  ${SCREEN_HOST_CORE_DIR}/tests/test_region.cpp
+  tests/test_e2e_record.cpp
+  tools/e2e_record.cpp)
 target_include_directories(screen_host_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests)
 target_link_libraries(screen_host_tests PRIVATE screen_host_core)
 add_test(NAME screen_host_tests COMMAND screen_host_tests)
