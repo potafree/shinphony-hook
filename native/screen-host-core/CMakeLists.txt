@@ -70,9 +70,10 @@ if(SCREEN_HOST_CORE_BUILD_TOOLS)
   target_link_libraries(screen_host_core_tests PRIVATE screen_e2e_probe_lib Threads::Threads)
   target_compile_options(screen_host_core_tests PRIVATE ${SCREEN_HOST_CORE_WARNINGS})
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    # GCC 15 reports a false -Warray-bounds inside libstdc++ for growing a
-    # small std::vector in test_protocol.cpp; the library and the probe keep it.
-    target_compile_options(screen_host_core_tests PRIVATE -Wno-array-bounds)
+    # GCC 15 reports false -Warray-bounds and -Wstringop-overflow inside
+    # libstdc++ for growing a small std::vector in test_protocol.cpp; the
+    # library and the probe keep both.
+    target_compile_options(screen_host_core_tests PRIVATE -Wno-array-bounds -Wno-stringop-overflow)
   endif()
   add_test(NAME screen_host_core_tests COMMAND screen_host_core_tests)
   # The CLI itself: usage on --help, and a JSON failure line when nothing listens.
