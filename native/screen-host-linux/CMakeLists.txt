@@ -30,8 +30,10 @@ add_library(screen_host_linux STATIC
   src/posix_fs.cpp
   src/ticket_watcher_posix.cpp
   src/server_posix.cpp
+  src/bitstream.cpp
   src/color.cpp
   src/synthetic_source.cpp
+  src/encoder.cpp
   src/portal_token.cpp
   src/portal_linux.cpp
 )
@@ -48,6 +50,7 @@ if(SCREEN_HOST_BUILD_TOOLS)
     tests/test_ticket_watcher_posix.cpp
     tests/test_server_posix.cpp
     tests/test_portal_token.cpp
+    tests/test_bitstream.cpp
     tests/test_color.cpp
   )
   target_include_directories(screen_host_linux_tests PRIVATE ${SCREEN_HOST_CORE_DIR}/tests tests)
