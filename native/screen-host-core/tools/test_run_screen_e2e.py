@@ -44,10 +44,10 @@ def probe_ok(**kw):
     r = {"ok": True, "step": "", "port": 47310, "connectMs": 4.0, "welcomeMs": 20.0, "firstFrameMs": 60.0,
          "width": 1920, "height": 1080, "codec": 1, "frames": 600, "keyframes": 3, "fps": 59.6,
          "gapsOver100Ms": 0, "gapsOver500Ms": 0, "clock": "shared",
-         "captureToArrived": {"count": 600, "p50": 12.0, "p95": 18.0, "max": 30.0},
+         "captureToArrivedMs": {"count": 600, "p50": 12.0, "p95": 18.0, "max": 30.0},
          "regions": [{"askedMs": 1000, "regionMs": 120.0, "keyframeMs": 400.0},
                      {"askedMs": 2000, "regionMs": 100.0, "keyframeMs": 300.0}],
-         "hostClipboards": 1, "bye": 0}
+         "clipboard": {"sent": True, "hostMessages": 1}, "bye": 0}
     r.update(kw)
     return r
 
@@ -252,7 +252,8 @@ class Orchestrate(unittest.TestCase):
         self.assertEqual(failed, ["steady_capture"])
 
     def test_a_probe_without_input_skips_input_driving_and_says_why(self):
-        rep = self.run_it(MockProbe(probe_ok(), supports_input=False), events=[], drive_input=True)
+        rep = self.run_it(MockProbe(probe_ok(), supports_input=False),
+                          events=[{"tUs": 1, "kind": "clipboard", "text": "from host"}], drive_input=True)
         by = {c["name"]: c for c in rep["checks"]}
         self.assertEqual(by["clicks"]["status"], "skip")
         self.assertIn("probe", by["clicks"]["detail"])
