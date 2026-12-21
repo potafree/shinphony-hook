@@ -37,3 +37,14 @@ The real-host checks in `RealScreenHostTests` are skipped unless asked for: they
 screen host on and `SHINPHONY_SH_STATE_DIR` naming its state dir, plus one of `SHINPHONY_SH_REAL_SECONDS`,
 `SHINPHONY_SH_REAL_REGION`, `SHINPHONY_SH_REAL_CARET` or `SHINPHONY_SH_REAL_TEXT`. They send no input except the
 text check, which types only into its own bench window (`swift Bench/bench_text.swift <dir>`).
+
+## End-to-end target
+
+`swift run e2e_target --work-dir DIR [--windowed WxH] [--set-clipboard TEXT]`
+opens an AppKit window that paints a 60 Hz frame counter, six colour swatches
+and click targets, has a plain text field, and records what reaches it in DIR
+(`ready.json`, `lost`, `events.jsonl`, `typed.txt`, `status.json`), the same
+files the Linux and Windows targets write. It reads nothing and sends nothing.
+`native/screen-host-core/tools/run_screen_e2e.py` judges the files. Its
+recorder and command line are the `ShinphonyE2ETarget` library, tested by
+`swift test --filter ShinphonyE2ETargetTests`.

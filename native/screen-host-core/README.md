@@ -70,3 +70,31 @@ usage error. The fields:
 | `pause` | `bytesWhilePaused` (from 250 ms after Pause to Resume) and `resumeKeyframeMs`. |
 | `requestedKeyframeMs`, `pointer`, `clipboard`, `regions` | What each request brought back and how long it took. The clipboard text is not reported. |
 | `desktopState`, `inputBlocked`, `bye`, `byeDetail`, `types` | The last DesktopState and InputBlocked, Bye, and a count per message type. |
+
+## run_screen_e2e.py
+
+The Layer 2 evaluator, the same on macOS, Windows and Linux. Start the
+platform's `e2e_target` (`--work-dir DIR`, `--windowed WxH`,
+`--set-clipboard TEXT`; its files are described in
+`native/screen-host-linux/tools/e2e_record.h`), arm a token, then:
+
+```sh
+python3 native/screen-host-core/tools/run_screen_e2e.py --work-dir DIR \
+  --probe build/core/screen_e2e_probe --port 47310 --token-file TOKEN_FILE \
+  --seconds 10 --report report.json
+```
+
+It waits for `ready.json`, runs the probe for steady video (frame rate, no
+stall over 500 ms, the host's clipboard round trip) and for Region, Refine and
+clear, reads the target's `events.jsonl`, `typed.txt` and `status.json`, and
+prints one JSON report of `pass`, `fail` and `skip` checks. Clicks and the drag
+must land within 2 points, the typed text (ASCII, CJK, emoji and a ZWJ
+sequence) must match code point for code point, and no modifier may stay held.
+Swatch colours are read from a decoded frame when `ffmpeg` is on the PATH
+(a test aid, never linked or shipped), else that check is skipped. With
+`--drive-input` the probe injects the clicks, drag and text itself when it has
+`--click-at`, `--drag-at` and `--type-at`; the current probe has none of them,
+so those checks are skipped with that reason, and the target's records are
+judged as they are when another tool injected the input. Exit status 0: no
+check failed; 1: one failed; 2: usage. Tests:
+`python3 -m unittest native/screen-host-core/tools/test_run_screen_e2e.py`.
