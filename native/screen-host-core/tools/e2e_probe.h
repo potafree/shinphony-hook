@@ -6,6 +6,15 @@
 // Resume, a pointer move, Clipboard and RegionRequest, and measures what comes
 // back: frame rate, capture->arrived latency, bit rate, frame gaps, Pong
 // round trips, Region and keyframe delays. The result is one JSON line.
+//
+// With --udp it also takes the host's UdpOffer (0x90): it probes the offered
+// port (PROBE_REQ at 0, 80 and 160 ms, given up after 250 ms), sends
+// UdpActivate (0x28) with the PROBE_ACK's path token, reassembles the UDP
+// shards (Cauchy RS FEC and NACKs) and sends MEDIA_FEEDBACK every 50 ms and
+// TcpMediaFeedback (0x2A) every 250 ms. After 600 ms without a valid
+// datagram it sends UdpDeactivate (0x29) and takes the video over SSH again.
+// --udp-loss drops that share of arriving datagrams; --udp-drop-at blackholes
+// UDP both ways from then on.
 #pragma once
 
 #include <cstdint>
@@ -70,6 +79,11 @@ struct Options {
   std::vector<RegionStep> regions;
   std::string dumpPath;  // Annex B stream of what arrived
   int connectTimeoutMs = 3000;
+  // UDP media.
+  bool udp = false;
+  double udpLossPercent = 0;  // arriving datagrams dropped at random
+  double udpDropAt = -1;      // seconds; from then on no datagram in or out
+  uint64_t udpSeed = 1;       // for the loss
 };
 
 // Milliseconds.
@@ -84,6 +98,23 @@ struct RegionResult {
   double regionMs = -1;   // Region came, after the request
   int told[4] = {-1, -1, -1, -1};
   double keyframeMs = -1;  // the first keyframe after Region, after the request
+};
+
+struct UdpResult {
+  bool offered = false;
+  bool active = false;     // activated at least once
+  bool activeAtEnd = false;
+  int port = 0;
+  double upgradeMs = -1;   // UdpOffer -> first frame decoded from UDP
+  double probeAckMs = -1;  // first PROBE_REQ -> PROBE_ACK
+  int framesUdp = 0, framesTcp = 0, duplicates = 0;
+  uint64_t fecRecovered = 0, nacksSent = 0, lostFrames = 0;
+  int fallbacks = 0;         // UdpDeactivate sent or received
+  int hostDeactivates = 0;   // 0x91 received
+  double fallbackMs = -1;    // --udp-drop-at -> first frame over SSH after it
+  uint64_t videoBeforeActivate = 0;  // video datagrams that came before UdpActivate went out
+  uint64_t datagramsIn = 0, datagramsDropped = 0, forged = 0;
+  int seqGaps = 0;           // decoded frame_seq not one more than the last
 };
 
 struct Result {
@@ -124,6 +155,8 @@ struct Result {
   bool haveTiming = false;  // the last Timing
   uint32_t captureToEncodedUs = 0, encodedToSentUs = 0, framesSent = 0, pictures = 0;
   std::map<int, int> types;  // message type -> count
+  bool udpAsked = false;
+  UdpResult udp;
 };
 
 Result Run(const Options& options);

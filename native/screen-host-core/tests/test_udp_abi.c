@@ -164,6 +164,14 @@ int main(int argc, char** argv) {
   shs_udp_host_stats_get(host, &stats);
   EXPECT(stats.fallback_requested == 1);
   EXPECT(stats.total_wire_bps == 500000);
+  /* Back on SSH: nothing more for the peer, the watchdog starts over. */
+  shs_udp_host_deactivate(host);
+  shs_udp_host_stats_get(host, &stats);
+  EXPECT(stats.path_validated == 0 && stats.fallback_requested == 0 && stats.queued_packets == 0);
+  EXPECT(shs_udp_host_submit_frame(host, &frame, now) == 0);
+  EXPECT(shs_udp_host_poll(host, now, out, sizeof(out)) == 0);
+  EXPECT(shs_udp_host_peer(host, peer_ip, &peer_size, &peer_port) == 0);
+  shs_udp_host_deactivate(NULL);
   shs_udp_host_destroy(host);
   shs_udp_host_destroy(NULL);
   shs_udp_host_stats_get(NULL, &stats);
