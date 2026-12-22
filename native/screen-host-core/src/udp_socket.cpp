@@ -10,6 +10,11 @@
 #include <ws2tcpip.h>
 #include <mstcpip.h>
 #include <bcrypt.h>
+#ifndef SIO_UDP_CONNRESET
+// mstcpip.h defines it only for some _WIN32_WINNT settings (Winsock IOCTLs
+// documentation: _WSAIOW(IOC_VENDOR, 12)).
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #else
 #include <arpa/inet.h>
 #include <errno.h>
