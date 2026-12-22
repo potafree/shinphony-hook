@@ -2,7 +2,8 @@ cmake_minimum_required(VERSION 3.24)
 project(screen_host_core LANGUAGES CXX)
 
 # The platform-independent part of the screen hosts (engine C protocol,
-# session, rate, ticket gate, input mapping, NAL units, picture math) and a
+# session, rate, ticket gate, input mapping, NAL units, picture math, the UDP
+# media fast path and its C ABI, include/screen_host/shs_udp.h) and a
 # cross-platform engine C client (screen_e2e_probe). Builds with Clang, GCC
 # and MSVC. The platform hosts add it with add_subdirectory and link
 # screen_host_core.
@@ -31,6 +32,14 @@ add_library(screen_host_core STATIC
   src/session.cpp
   src/ticket.cpp
   src/video_math.cpp
+  src/udp_crypto.cpp
+  src/udp_wire.cpp
+  src/udp_fec.cpp
+  src/udp_sharder.cpp
+  src/udp_pacer.cpp
+  src/udp_rate.cpp
+  src/udp_session.cpp
+  src/shs_udp.cpp
 )
 target_include_directories(screen_host_core PUBLIC include)
 target_compile_features(screen_host_core PUBLIC cxx_std_20)
@@ -66,7 +75,14 @@ if(SCREEN_HOST_CORE_BUILD_TOOLS)
     tests/test_region.cpp
     tests/mock_host.cpp
     tests/test_e2e_probe.cpp
+    tests/test_udp_crypto_replay.cpp
+    tests/test_udp_mtu_and_pacing.cpp
+    tests/test_fec_nack_loss_sim.cpp
+    tests/test_delay_gradient_ssh_coexistence.cpp
   )
+  # The golden vectors the iOS client checks byte for byte.
+  target_compile_definitions(screen_host_core_tests PRIVATE
+    SHS_UDP_VECTORS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/test_vectors/udp_media_v1.json")
   target_link_libraries(screen_host_core_tests PRIVATE screen_e2e_probe_lib Threads::Threads)
   target_compile_options(screen_host_core_tests PRIVATE ${SCREEN_HOST_CORE_WARNINGS})
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -76,6 +92,25 @@ if(SCREEN_HOST_CORE_BUILD_TOOLS)
     target_compile_options(screen_host_core_tests PRIVATE -Wno-array-bounds -Wno-stringop-overflow)
   endif()
   add_test(NAME screen_host_core_tests COMMAND screen_host_core_tests)
+
+  # Writes test_vectors/udp_media_v1.json (deterministic; the tests check the
+  # committed file against the code).
+  add_executable(udp_media_vectors tools/udp_media_vectors.cpp)
+  target_link_libraries(udp_media_vectors PRIVATE screen_host_core)
+  target_compile_options(udp_media_vectors PRIVATE ${SCREEN_HOST_CORE_WARNINGS})
+
+  # shs_udp.h must stay plain C: a C translation unit drives a session.
+  enable_language(C)
+  add_executable(shs_udp_abi_smoke tests/test_udp_abi.c)
+  set_target_properties(shs_udp_abi_smoke PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+                                                     LINKER_LANGUAGE CXX)
+  target_link_libraries(shs_udp_abi_smoke PRIVATE screen_host_core)
+  if(MSVC)
+    target_compile_options(shs_udp_abi_smoke PRIVATE /W4)
+  else()
+    target_compile_options(shs_udp_abi_smoke PRIVATE -Wall -Wextra -pedantic)
+  endif()
+  add_test(NAME shs_udp_abi_smoke COMMAND shs_udp_abi_smoke)
   # The CLI itself: usage on --help, and a JSON failure line when nothing listens.
   add_test(NAME screen_e2e_probe_help COMMAND screen_e2e_probe --help)
   set_tests_properties(screen_e2e_probe_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: screen_e2e_probe")

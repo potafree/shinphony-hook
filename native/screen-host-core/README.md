@@ -19,9 +19,11 @@ library (and Winsock 2 for the probe on Windows).
 | `src/ticket.cpp` | Ticket names and JSON, acks, the token gate (single use, 60 s, every nonce remembered). |
 | `src/input_map.cpp` | Keysyms to US-position scan codes or Unicode, text runs. |
 | `src/nal.cpp`, `src/video_math.cpp` | Annex B to length-prefixed NAL units, picture size, region plan, changed rows, percentiles. |
-| `include/screen_host/` | Their headers, `session_deps.h` and `server_config.h`. |
-| `tools/` | `screen_e2e_probe` (`e2e_probe.*`, `probe_net.*`: POSIX sockets and Winsock 2). |
-| `tests/` | `screen_host_core_tests`: the core's unit tests and the probe against a loopback mock host (`mock_host.*`). |
+| `src/udp_*.cpp`, `src/shs_udp.cpp` | UDP media v1 (see below) and its C ABI. |
+| `include/screen_host/` | Their headers, `session_deps.h`, `server_config.h` and `shs_udp.h`. |
+| `test_vectors/udp_media_v1.json` | Golden UDP media vectors for other implementations (written by `tools/udp_media_vectors.cpp`). |
+| `tools/` | `screen_e2e_probe` (`e2e_probe.*`, `probe_net.*`: POSIX sockets and Winsock 2), `udp_media_vectors`. |
+| `tests/` | `screen_host_core_tests`: the core's unit tests, the probe against a loopback mock host (`mock_host.*`) and the UDP media simulations; `shs_udp_abi_smoke` (`test_udp_abi.c`, plain C99). |
 
 ## Build and test
 
@@ -33,6 +35,41 @@ ctest --test-dir build/core --output-on-failure
 
 With the Visual Studio generator add `--config Release` to the build and
 `-C Release` to ctest.
+
+## UDP media v1
+
+The video fast path next to the SSH stream: authenticated datagrams of at
+most 1200 bytes, FEC, pacing and delay-based rate control. Input, control and
+the fallback video stay on SSH. Nothing here opens a socket or reads a clock;
+the hosts wire it up. No dependencies; the cryptography follows the public
+specifications named in each header.
+
+| Header | What |
+| --- | --- |
+| `udp_crypto.h` | ChaCha20-Poly1305 (RFC 8439), SHA-256, HMAC, HKDF-SHA256 (RFC 5869); per-session keys `HKDF(master secret, salt = session id)` with the labels `shinphony-udp-v1-{c2h,h2c,iv-c2h,iv-h2c,cookie}`; nonce = 4-byte direction salt + 64-bit packet sequence; path token; 128-packet replay window, moved only after the tag verified. |
+| `udp_wire.h` | 20-byte cleartext header (magic `0x53`, version 1, type, generation, session id, sequence) as associated data, payload, 16-byte tag. PROBE_REQ/ACK (64-byte payloads: no amplification), VIDEO_SHARD/FEC_SHARD with the 24-byte shard header, MEDIA_FEEDBACK, HEARTBEAT, inline Region/VideoFormat for keyframes and their epochs. |
+| `udp_fec.h` | Systematic Cauchy Reed-Solomon over GF(2^8) (0x11d), k <= 32 data and m <= 12 parity shards, `C[j][i] = 1 / (i ^ (32 + j))`. |
+| `udp_sharder.h` | Loss tiers (tier 0: P k <= 16 m 1, keyframe k <= 16 m 2; tier 1 from 0.3%: 15/3, 12/4; tier 2 above 2.5%: 10/4, 8/4), the packetizer (1140-byte shards), the 256-shard retransmit ring, the reassembler with the NACK selector (RTT <= 120 ms), and the sequence gate that only passes a P-frame right after the last decoded frame. |
+| `udp_pacer.h` | Token bucket at 1.25 x the wire rate (1.5 x for keyframes), at most 8 packets / 9.6 KB at once. |
+| `udp_rate.h` | Delay-gradient controller from MEDIA_FEEDBACK: 10 s windowed minimum delay, queueing delay EWMA and 200 ms trend, SSH RTT guard, in-flight bound, FEC-aware encoder target, refine boost off at >= 1% loss, 300 ms clamp and 600 ms fallback. |
+| `udp_session.h` | Host and client sessions over the above, path validation before any video. |
+| `shs_udp.h` | The host session as a plain C ABI (for the Swift macOS host). |
+
+Changes from the first design: MEDIA_FEEDBACK carries the raw one-way delay
+sample (`owd_us`; the host owns the estimator), loss as `loss_q16` (65535 =
+100%, fine enough for the 0.3% tier step), `ack_seq` (highest packet sequence
+received, for bytes in flight without counting lost packets) and a flags byte
+(bit 0: keyframe request). A NACK goes out in two feedback datagrams at least
+10 ms apart, and a shard whose retransmission does not arrive in
+1.5 x RTT + 20 ms is asked for once more, with one spare; without that a
+single lost feedback datagram or one burst costs a keyframe.
+
+Regenerate the vectors after a wire change (the tests fail until the file
+matches):
+
+```sh
+build/core/udp_media_vectors > native/screen-host-core/test_vectors/udp_media_v1.json
+```
 
 ## screen_e2e_probe
 
