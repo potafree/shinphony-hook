@@ -132,6 +132,27 @@ func launchScreenHost(stateDir string) error {
 	return nil
 }
 
+// launchScreenHostForeground opens the Hook App in front on its permission
+// guide, which asks the desktop portal for the one screen and input grant. An
+// app that already runs finds the request file the CLI wrote and comes to the
+// front itself; a stopped one is started with --show-permissions (a transient
+// user service, in the graphical session).
+func launchScreenHostForeground(stateDir string) (bool, error) {
+	app, ok := screenHostAppPath()
+	if !ok {
+		return false, errors.New("hook app not installed")
+	}
+	if _, known, running := defaultScreenEnv(stateDir).readHost(); known && running {
+		return true, nil
+	}
+	out, err := screenLaunchRun("systemd-run", "--user", "--unit="+screenHostTransientUnit(stateDir), "--collect", "--quiet",
+		"--property=PartOf=graphical-session.target", "--", app, "--show-permissions", "--state-dir", stateDir)
+	if err != nil {
+		return false, fmt.Errorf("systemd-run: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return true, nil
+}
+
 // screenHostTransientUnit is app-<app id>@<instance>.service, one instance
 // per state dir (tests run their own next to the user's app).
 func screenHostTransientUnit(stateDir string) string {

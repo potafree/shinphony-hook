@@ -85,6 +85,8 @@ type screenEnv struct {
 	stateDir     string
 	appPath      func() (string, bool)
 	launch       func() error
+	quit         func() error         // the app quits (a normal quit); nil: nothing to stop
+	foreground   func() (bool, error) // the app opens in front on its permission guide; reports whether a dialog may follow
 	desktop      func() string
 	processStart func(pid int) (time.Time, bool)
 	ackWait      time.Duration
@@ -93,9 +95,18 @@ type screenEnv struct {
 
 func defaultScreenEnv(stateDir string) screenEnv {
 	return screenEnv{
-		stateDir:     stateDir,
-		appPath:      screenHostAppPath,
-		launch:       func() error { return launchScreenHost(stateDir) },
+		stateDir: stateDir,
+		appPath:  screenHostAppPath,
+		launch:   func() error { return launchScreenHost(stateDir) },
+		quit: func() error {
+			sys := defaultAppSystem(stateDir)
+			path, ok := sys.installed()
+			if !ok {
+				return nil
+			}
+			return sys.quit(path)
+		},
+		foreground:   func() (bool, error) { return launchScreenHostForeground(stateDir) },
 		desktop:      screenConsoleDesktop,
 		processStart: screenProcessStart,
 		ackWait:      5 * time.Second,
@@ -122,18 +133,27 @@ func resolveStateDir(dir string) string {
 	return dir
 }
 
+const screenUsage = "usage: " + commandName + " screen status|arm|enable|disable|prompt-permissions --json"
+
 func screenCLIWith(env screenEnv, args []string, stdin io.Reader, stdout io.Writer) error {
 	env.stateDir = resolveStateDir(env.stateDir)
 	if len(args) != 2 || args[1] != "--json" {
-		return errors.New("usage: " + commandName + " screen status|arm --json")
+		return errors.New(screenUsage)
 	}
+	enc := json.NewEncoder(stdout)
 	switch args[0] {
 	case "status":
-		return json.NewEncoder(stdout).Encode(screenReadStatus(env))
+		return enc.Encode(screenReadStatus(env))
 	case "arm":
-		return json.NewEncoder(stdout).Encode(screenArm(env, stdin))
+		return enc.Encode(screenArm(env, stdin))
+	case "enable":
+		return enc.Encode(screenSetEnabled(env, true))
+	case "disable":
+		return enc.Encode(screenSetEnabled(env, false))
+	case "prompt-permissions":
+		return enc.Encode(screenPromptPermissions(env))
 	}
-	return errors.New("usage: " + commandName + " screen status|arm --json")
+	return errors.New(screenUsage)
 }
 
 func (env screenEnv) hostDir() string   { return filepath.Join(env.stateDir, screenHostDirName) }

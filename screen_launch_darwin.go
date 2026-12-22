@@ -116,6 +116,26 @@ func bundleIdentifier(app string) string {
 	return id
 }
 
+// launchScreenHostForeground opens the Hook App in front of the user on its
+// permission guide (`--show-permissions`, no `-g`, no `--background`); an app
+// that already runs comes to the front and finds the request file the CLI
+// wrote. macOS shows the Screen Recording list and prompt.
+func launchScreenHostForeground(stateDir string) (bool, error) {
+	app, ok := screenHostAppPath()
+	if !ok {
+		return false, errors.New("hook app not installed")
+	}
+	args := []string{"-a", app, "--args", "--show-permissions", "--state-dir", stateDir}
+	if _, set, _ := appDirOverride(); set {
+		args = append([]string{"-n"}, args...)
+	}
+	out, err := screenLaunchRun("/usr/bin/open", args...)
+	if err != nil {
+		return false, fmt.Errorf("open %s: %v: %s", app, err, strings.TrimSpace(string(out)))
+	}
+	return true, nil
+}
+
 // launchScreenHost starts the installed Hook App (the one screenHostAppPath
 // finds) in this user's desktop session with this CLI's state dir, or wakes
 // it when it runs (a running app keeps its own state dir); -g keeps it in the

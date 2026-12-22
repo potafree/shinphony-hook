@@ -193,3 +193,9 @@ func windowsProcessRunning(path string) bool {
 	}
 	return false
 }
+
+// launchScreenHostForeground: Windows asks for no permission (capture and
+// input need no grant), so nothing is shown; the host is only started.
+func launchScreenHostForeground(stateDir string) (bool, error) {
+	return false, launchScreenHost(stateDir)
+}

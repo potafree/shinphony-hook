@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'hook_model.dart';
@@ -9,27 +10,48 @@ import 'views/status_view.dart';
 class HookApp extends StatelessWidget {
   final HookModel model;
   final int initialTab;
-  const HookApp({super.key, required this.model, this.initialTab = 0});
+
+  /// A later request to show another tab (the CLI asking for permissions).
+  final ValueListenable<int?>? tabRequests;
+  const HookApp({super.key, required this.model, this.initialTab = 0, this.tabRequests});
 
   @override
   Widget build(BuildContext context) => MaterialApp(
         title: 'Shinphony Hook',
         debugShowCheckedModeBanner: false,
         theme: Tok.theme(),
-        home: HookShell(model: model, initialTab: initialTab),
+        home: HookShell(model: model, initialTab: initialTab, tabRequests: tabRequests),
       );
 }
 
 class HookShell extends StatefulWidget {
   final HookModel model;
   final int initialTab;
-  const HookShell({super.key, required this.model, this.initialTab = 0});
+  final ValueListenable<int?>? tabRequests;
+  const HookShell({super.key, required this.model, this.initialTab = 0, this.tabRequests});
   @override
   State<HookShell> createState() => _HookShellState();
 }
 
 class _HookShellState extends State<HookShell> {
   late int tab = widget.initialTab;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.tabRequests?.addListener(_tabRequested);
+  }
+
+  @override
+  void dispose() {
+    widget.tabRequests?.removeListener(_tabRequested);
+    super.dispose();
+  }
+
+  void _tabRequested() {
+    final t = widget.tabRequests?.value;
+    if (t != null && t != tab) setState(() => tab = t);
+  }
 
   static const _tabs = [
     (Icons.monitor_heart_outlined, 'Status'),
