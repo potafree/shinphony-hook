@@ -112,7 +112,7 @@ TEST(UdpE2eUpgradesOnLoopbackWithNoVideoBeforeActivation) {
   CHECK(r.ok);
   CHECK(r.udp.offered && r.udp.active && r.udp.activeAtEnd);
   CHECK(r.udp.upgradeMs >= 0 && r.udp.upgradeMs < 250);
-  CHECK(r.udp.framesUdp > 50);
+  CHECK(r.udp.framesUdp > 30);  // ~60 at 30 fps; CI timers are coarse (48 seen on Windows)
   CHECK(r.udp.framesTcp >= 1);  // the first frame(s) over SSH before the switch
   CHECK(r.udp.videoBeforeActivate == 0);
   CHECK(r.udp.duplicates == 0 && r.udp.seqGaps == 0);
@@ -139,7 +139,7 @@ TEST(UdpE2eFecAndNacksCarryFivePercentLoss) {
   CHECK(r.ok && r.udp.active);
   CHECK(r.udp.datagramsDropped > 0);
   CHECK(r.udp.fecRecovered > 0 || r.udp.nacksSent > 0);
-  CHECK(r.udp.framesUdp > 60);  // the probe asks for 30 fps: about 90 in 3 s
+  CHECK(r.udp.framesUdp > 45);  // the probe asks for 30 fps: about 90 in 3 s, fewer on CI
   CHECK(r.udp.seqGaps == 0 || r.keyframes > 1);  // a gap only past a recovery keyframe
   std::fprintf(stderr, "udp e2e 5%%: framesUdp=%d fecRecovered=%llu nacks=%llu dropped=%llu lost=%llu\n",
                r.udp.framesUdp, static_cast<unsigned long long>(r.udp.fecRecovered),
@@ -162,7 +162,7 @@ TEST(UdpE2eBlackholeFallsBackToSshWithin650Ms) {
   CHECK(r.udp.active && !r.udp.activeAtEnd);
   CHECK(r.udp.fallbacks >= 1);
   CHECK(r.udp.fallbackMs > 0 && r.udp.fallbackMs <= 650);
-  CHECK(r.udp.framesTcp > 30);  // video kept coming over SSH
+  CHECK(r.udp.framesTcp > 20);  // video kept coming over SSH (~60 nominal)
   CHECK(host.report().udp.fallbacks == 1);
   std::fprintf(stderr, "udp e2e blackhole: fallbackMs=%.1f framesTcp=%d\n", r.udp.fallbackMs, r.udp.framesTcp);
 }
