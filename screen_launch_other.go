@@ -10,3 +10,5 @@ func screenHostAppPath() (string, bool) { return "", false }
 func launchScreenHost(string) error { return errScreenHostUnsupported }
 
 func screenConsoleDesktop() string { return "none" }
+
+func launchScreenHostForeground(string) (bool, error) { return false, errScreenHostUnsupported }

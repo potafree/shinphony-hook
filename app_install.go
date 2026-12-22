@@ -110,6 +110,7 @@ type appSystem struct {
 	start       func(stateDir string) error
 	health      func(since time.Time) bool
 	session     func() bool
+	screen      func() screenStatus // the screen snapshot ensure reports; nil: read the real one
 }
 
 // appDirOverride: SHINPHONY_HOOK_APP_DIR, for tests and CI only. When set,
@@ -143,10 +144,16 @@ func appCLI(dir string, args []string, out io.Writer) error {
 	return appCLIWith(dir, defaultAppSystem(dir), args, out)
 }
 
-const appUsage = "usage: app status|check|install|update --json"
+const appUsage = "usage: app status|check|install|update --json | app ensure [--enable] --json"
 
 func appCLIWith(dir string, sys appSystem, args []string, out io.Writer) error {
-	if len(args) != 2 || args[1] != "--json" {
+	ensure, enable := false, false
+	if len(args) > 0 && args[0] == "ensure" {
+		var ok bool
+		if ensure, enable, ok = parseEnsureArgs(args[1:]); !ok {
+			return errors.New(appUsage)
+		}
+	} else if len(args) != 2 || args[1] != "--json" {
 		return errors.New(appUsage)
 	}
 	enc := json.NewEncoder(out)
@@ -165,6 +172,7 @@ func appCLIWith(dir string, sys appSystem, args []string, out io.Writer) error {
 	}
 	mode := args[0]
 	switch mode {
+	case "ensure":
 	case "status":
 		res := map[string]any{"installed": installed, "platform": appPlatform()}
 		if installed {
@@ -192,7 +200,8 @@ func appCLIWith(dir string, sys appSystem, args []string, out io.Writer) error {
 	if mode == "update" && !installed {
 		return fail("app_not_installed")
 	}
-	if mode != "check" && sys.session() {
+	// ensure checks for a session once it knows it must replace the app.
+	if mode != "check" && mode != "ensure" && sys.session() {
 		return fail("screen_session_active")
 	}
 	if prepareDir(dir) != nil || prepareDir(ud) != nil {
@@ -246,7 +255,18 @@ func appCLIWith(dir string, sys appSystem, args []string, out io.Writer) error {
 		return fail("hook_too_old")
 	}
 	if installed && !newer {
+		if ensure {
+			if enable {
+				if err = ensureEnabled(dir, sys, path); err != nil {
+					return fail("switch_write_failed")
+				}
+			}
+			return enc.Encode(ensureResult("unchanged", dir, sys, rec.Version, rec.Sequence, path))
+		}
 		return enc.Encode(map[string]any{"updated": false, "sequence": rec.Sequence, "version": rec.Version})
+	}
+	if ensure && sys.session() {
+		return fail("screen_session_active")
 	}
 	// From here on the outcome is recorded: the app that asked may be gone.
 	failed := fail
@@ -290,6 +310,12 @@ func appCLIWith(dir string, sys appSystem, args []string, out io.Writer) error {
 		return fail("app_signature_refused")
 	}
 
+	if enable {
+		// Before the app starts, so its host listens at once.
+		if _, err = writeScreenSwitch(dir, true); err != nil {
+			return fail("switch_write_failed")
+		}
+	}
 	if installed {
 		_ = sys.quit(dest)
 		os.RemoveAll(old)
@@ -316,6 +342,9 @@ func appCLIWith(dir string, sys appSystem, args []string, out io.Writer) error {
 			return fail("app_record_failed")
 		}
 		writeAppLast(ud, key, "", tg.Sequence, tg.Version)
+		if ensure {
+			return enc.Encode(ensureResult(key, dir, sys, tg.Version, tg.Sequence, dest))
+		}
 		return enc.Encode(map[string]any{key: true, "sequence": tg.Sequence, "version": tg.Version, "path": dest})
 	}
 	// Not healthy: put the previous app back.
@@ -451,4 +480,51 @@ func appHealthy(dir string, since time.Time) bool {
 func appSessionActive(dir string) bool {
 	s, known, running := defaultScreenEnv(resolveStateDir(dir)).readHost()
 	return known && running && s.Session
+}
+
+// parseEnsureArgs: `--json`, with an optional `--enable`, in either order.
+func parseEnsureArgs(args []string) (ensure, enable, ok bool) {
+	json := false
+	for _, a := range args {
+		switch a {
+		case "--json":
+			json = true
+		case "--enable":
+			enable = true
+		default:
+			return false, false, false
+		}
+	}
+	return true, enable, json
+}
+
+// ensureEnabled makes sure the user's switch is on and the app that reads it
+// is running: a stopped app is started; a running one reads the switch only at
+// start, so it is restarted when the file changed (unless a phone is on it).
+func ensureEnabled(dir string, sys appSystem, path string) error {
+	changed, err := writeScreenSwitch(dir, true)
+	if err != nil {
+		return err
+	}
+	_, known, running := defaultScreenEnv(resolveStateDir(dir)).readHost()
+	if known && running {
+		if !changed || sys.session() {
+			return nil
+		}
+		_ = sys.quit(path)
+	}
+	_ = sys.start(dir)
+	return nil
+}
+
+// ensureResult is what `app ensure` prints: what was done, and the screen
+// status the phone needs next.
+func ensureResult(action string, dir string, sys appSystem, version string, sequence int64, path string) map[string]any {
+	on, _ := readScreenSwitch(dir)
+	snapshot := sys.screen
+	if snapshot == nil {
+		snapshot = func() screenStatus { return screenReadStatus(defaultScreenEnv(resolveStateDir(dir))) }
+	}
+	return map[string]any{"installed": true, "action": action, "version": version, "sequence": sequence,
+		"path": path, "enabled": on, "screen": snapshot()}
 }

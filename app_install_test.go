@@ -137,6 +137,7 @@ func (f *fakeAppOS) system(t *testing.T) appSystem {
 		start:   func(stateDir string) error { f.steps = append(f.steps, "start"); return nil },
 		health:  func(since time.Time) bool { f.steps = append(f.steps, "health"); return f.healthy },
 		session: func() bool { return f.session },
+		screen:  func() screenStatus { return screenStatus{V: 1, Installed: true, Ports: []int{}} },
 	}
 }
 

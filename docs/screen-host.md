@@ -44,6 +44,31 @@ Prints `{"ok":true}` or `{"ok":false,"reason":"…"}`:
 Checks run in this order and none of them starts the app. Otherwise the CLI
 writes the ticket, starts or wakes the app (`launchScreenHost`), and waits.
 
+## One-tap setup commands
+
+All print one JSON object.
+
+- `shinphony-hook app ensure [--enable] --json`: install the signed `app/<platform>`
+  target when missing, update it when older or not installed by this CLI, leave it
+  alone when current. `action` is `installed`, `updated` or `unchanged`; the object
+  also has `version`, `sequence`, `path`, `enabled` (the switch) and `screen` (a
+  `screen status` snapshot). With `--enable` the switch file is written first, so
+  the app listens as soon as it starts; an app that runs is restarted when the
+  switch changed (not during a remote screen session). A replacement during a
+  session is refused (`screen_session_active`).
+- `screen enable --json` / `screen disable --json`: write
+  `<state>/screen-host/switch.json` (`{"v":1,"enabled":true|false}`, owner-only,
+  atomic), start (enable) or quit (disable) the app, and print the fresh
+  `screen status`. Without the app installed only the switch is written.
+- `screen prompt-permissions --json`: the one command that opens the app in front
+  of the user, on its Remote screen tab (`--show-permissions`, no `--background`; a
+  running app is told through an owner-only `screen-host/show-permissions` file).
+  Refused with `{"ok":false,"reason":"no-desktop"|"locked"|"not-installed"}`.
+  macOS: the app registers in the Screen Recording list, opens that pane, and
+  restarts itself once when the user turns the switch on. Linux: the app asks the
+  desktop portal. Windows needs no grant: `{"ok":true,"prompted":false}`.
+  `screen arm` never prompts.
+
 ## Ticket and ack
 
 - `tickets/` is `0700` (Windows: owner-only ACL, owner = the signed-in user).
