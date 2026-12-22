@@ -60,3 +60,9 @@ jobs:
         run: |
           python3 tool/test_package_linux.py
           sh tool/package_linux.sh build/linux/x64/release/bundle "$RUNNER_TEMP/shinphony-hook-app-linux-amd64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shinphony-hook-app-linux-amd64
+          path: ${{ runner.temp }}/shinphony-hook-app-linux-amd64.zip
+          if-no-files-found: error
+          retention-days: 7
