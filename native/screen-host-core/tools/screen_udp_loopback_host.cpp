@@ -46,8 +46,11 @@ int main(int argc, char** argv) {
         return 2;
       }
     } else if (a == "--udp-ports") {
-      unsigned lo = 0, hi = 0;
-      if (std::sscanf(next().c_str(), "%u-%u", &lo, &hi) != 2 || lo < 1 || hi > 65535 || lo > hi) {
+      const std::string v = next();
+      char* end = nullptr;
+      const unsigned long lo = std::strtoul(v.c_str(), &end, 10);
+      const unsigned long hi = *end == '-' ? std::strtoul(end + 1, &end, 10) : 0;
+      if (v.empty() || *end != '\0' || lo < 1 || hi > 65535 || lo > hi) {
         Usage(stderr);
         return 2;
       }
