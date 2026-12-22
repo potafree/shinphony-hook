@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -17,6 +18,8 @@
 #include "screen_host/nal.h"
 #include "screen_host/protocol.h"
 #include "screen_host/rate.h"
+#include "screen_host/udp_session.h"
+#include "screen_host/udp_socket.h"
 #include "screen_host/video_math.h"
 
 namespace shs {
@@ -103,6 +106,26 @@ class Session {
     // The desktop now; polled while the session waits for an active desktop
     // before its first capture.
     std::function<DesktopState()> desktopNow;
+    // Opens the session's UDP media socket (docs/screen-protocol.md › UDP
+    // media); null, or returning null: video stays on the SSH stream and no
+    // UdpOffer is sent. Datagrams that arrive go to OnDatagram.
+    std::function<std::unique_ptr<udp::UdpLink>()> openUdp;
+    // Random bytes for the UDP keys and session id; null: udp::SecureRandom.
+    std::function<bool(uint8_t*, size_t)> random;
+  };
+
+  // What the session's UDP media path did (tests, the probe's host).
+  struct UdpCounters {
+    bool offered = false;     // a UdpOffer is live (socket bound, keys made)
+    bool active = false;      // video goes over UDP now
+    bool frameSeq = false;    // VideoFrame carries HAS_FRAME_SEQ
+    uint64_t sessionId = 0;
+    uint32_t lastFrameSeq = 0;  // the newest frame_seq handed out
+    uint64_t offers = 0, activations = 0, fallbacks = 0, refusedActivations = 0;
+    uint64_t framesUdp = 0, framesTcp = 0, recoveryKeyframes = 0;
+    uint64_t activationKeyframes = 0;  // the client could not place the first UDP frame
+    uint64_t datagramsIn = 0, probeAcks = 0, videoDatagramsOut = 0, heartbeats = 0;
+    int64_t encoderTargetBps = 0;  // last rate the encoder was told while on UDP
   };
 
   static constexpr int64_t kRefineDelayMicros = 300'000;
@@ -118,6 +141,12 @@ class Session {
   // kMaxPendingText characters wait; the rest of a longer Text is dropped.
   static constexpr int64_t kTextGapMicros = 8'000;
   static constexpr size_t kMaxPendingText = 4096;
+  // A HEARTBEAT goes over UDP when nothing else went out for this long, so
+  // the client tells a still screen from a dead path (its 600 ms rule).
+  static constexpr int64_t kUdpHeartbeatMicros = 200'000;
+  // TcpMediaFeedback older than this no longer holds pictures back (a client
+  // that stopped sending it must not stall the video).
+  static constexpr int64_t kTcpFeedbackFreshMicros = 1'000'000;
 
   explicit Session(Ports ports);
 
@@ -144,6 +173,16 @@ class Session {
   void PumpInput(int64_t nowMicros);
   // When the next waiting input is due, or -1 when nothing waits.
   int64_t InputDueMicros() const;
+  // A datagram on the session's UDP socket (from the link's thread, posted
+  // to the session's). Only a valid PROBE_REQ is answered, with exactly one
+  // PROBE_ACK of the same size to its sender; no video leaves before the
+  // client echoes that probe's path token in UdpActivate.
+  void OnDatagram(const uint8_t* data, size_t size, const udp::Endpoint& from, int64_t nowMicros);
+  // Sends the paced datagrams that are due (and a heartbeat when idle).
+  void PumpUdp(int64_t nowMicros);
+  // When PumpUdp has something to send next, or -1 (UDP not active).
+  int64_t UdpDueMicros(int64_t nowMicros);
+  UdpCounters udpCounters() const;
   void Close();
 
   // Pipeline thread: whether a picture captured now should be encoded.
@@ -164,6 +203,15 @@ class Session {
   void MaybeRefine(int64_t now);
   void SetRegion(const proto::RegionRequest& request, int64_t now);
   void End(proto::ByeReason reason, const std::string& detail);
+  // UDP media.
+  void OfferUdp();
+  void CloseUdp();
+  void ActivateUdp(const proto::UdpActivate& m, int64_t now);
+  // Video back to SSH; a keyframe when the client may have missed frames.
+  void FallBackToTcp(uint32_t lastDecoded, proto::UdpReason reason, bool tellClient, int64_t now);
+  void TickUdp(int64_t now);
+  void ApplyUdpRate();
+  bool SendFrameOverUdp(const EncodedUnit& unit, uint32_t seq, int64_t now);
 
   Ports ports_;
   std::mutex rateMu_;
@@ -182,6 +230,26 @@ class Session {
 
   std::vector<std::vector<uint8_t>> sentParameterSets_;
   bool needFormat_ = true;
+  // VideoFormat and Region messages sent so far: the n-th is epoch n, which
+  // UDP shards carry (and inline on keyframes when it moved on).
+  uint16_t formatEpoch_ = 0, regionEpoch_ = 0;
+
+  // UDP media (docs/screen-protocol.md › UDP media).
+  std::unique_ptr<udp::UdpLink> udpLink_;
+  std::unique_ptr<udp::HostSession> udpHost_;
+  std::atomic<bool> udpActive_{false};
+  bool clientKnowsUdp_ = false;  // sent 0x28/0x29/0x2A: VideoFrame gets HAS_FRAME_SEQ
+  uint32_t frameSeq_ = 0;
+  uint32_t lastTaggedTcpSeq_ = 0;  // the newest SSH frame sent with HAS_FRAME_SEQ
+  uint16_t inlineFormatEpoch_ = 0, inlineRegionEpoch_ = 0;
+  int64_t lastUdpSendMicros_ = 0;
+  int64_t appliedUdpBps_ = 0;
+  int64_t clientMaxBps_ = 0;   // Settings max bit rate (0: none)
+  uint32_t tcpLastDecoded_ = 0;  // from TcpMediaFeedback
+  // SSH-side in-flight from TcpMediaFeedback: sample bytes sent minus acked.
+  std::atomic<uint64_t> tcpVideoBytesSent_{0}, tcpAckedBytes_{0};
+  std::atomic<int64_t> tcpFeedbackMicros_{-1};
+  UdpCounters udp_;
 
   // Refine bookkeeping.
   int64_t lastPictureMicros_ = 0;
@@ -217,6 +285,7 @@ class Session {
   // character each.
   void QueueInput(proto::ClientMessage m, int64_t now);
   void DropInput();
+  void SendVideoFormatIfNeeded(const EncodedUnit& unit);
   std::deque<proto::ClientMessage> pendingInput_;
   size_t pendingText_ = 0;
   int64_t lastTextMicros_ = INT64_MIN / 2;

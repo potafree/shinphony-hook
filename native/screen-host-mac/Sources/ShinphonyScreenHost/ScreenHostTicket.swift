@@ -5,9 +5,40 @@ import Foundation
 public struct ScreenHostTicket: Equatable {
   public let token: String
   public let nonce: String
-  public init(token: String, nonce: String) {
+  /// Where the UDP media socket binds (the address sshd took the session
+  /// on); nil: no UDP, video stays on SSH.
+  public let udp: ScreenUdpBinding?
+  public init(token: String, nonce: String, udp: ScreenUdpBinding? = nil) {
     self.token = token
     self.nonce = nonce
+    self.udp = udp
+  }
+}
+
+/// A ticket's bindIp (an IPv4 or IPv6 literal) and optional port range
+/// (0, 0: an ephemeral port).
+public struct ScreenUdpBinding: Equatable {
+  public let bindIp: String
+  public let portMin: UInt16, portMax: UInt16
+  public init(bindIp: String, portMin: UInt16 = 0, portMax: UInt16 = 0) {
+    self.bindIp = bindIp
+    self.portMin = portMin
+    self.portMax = portMax
+  }
+
+  /// The address as 4 or 16 bytes; nil when it is not a literal (names,
+  /// zones and brackets are not).
+  public var address: [UInt8]? { Self.parse(bindIp) }
+
+  static func parse(_ ip: String) -> [UInt8]? {
+    // Only hex digits, dots and colons (Darwin's inet_pton takes a %zone).
+    guard !ip.isEmpty, ip.utf8.count <= 45,
+          ip.utf8.allSatisfy({ $0 == 46 || $0 == 58 || (48...57).contains($0) || (97...102).contains($0 | 0x20) })
+    else { return nil }
+    var v4 = in_addr(), v6 = in6_addr()
+    if inet_pton(AF_INET, ip, &v4) == 1 { return withUnsafeBytes(of: &v4) { Array($0) } }
+    if inet_pton(AF_INET6, ip, &v6) == 1 { return withUnsafeBytes(of: &v6) { Array($0) } }
+    return nil
   }
 }
 
@@ -153,11 +184,27 @@ public final class ScreenHostTicketWatcher {
     let count = read(fd, &buffer, buffer.count)
     guard count > 0, count <= maxTicketBytes,
           let object = try? JSONSerialization.jsonObject(with: Data(buffer[0..<count])) as? [String: Any],
-          Set(object.keys) == ["v", "token", "nonce"],
+          Set(object.keys).isSubset(of: ["v", "token", "nonce", "bindIp", "udpPortMin", "udpPortMax"]),
+          Set(object.keys).isSuperset(of: ["v", "token", "nonce"]),
           let v = object["v"] as? NSNumber, CFGetTypeID(v) == CFNumberGetTypeID(), v.intValue == 1,
           let token = object["token"] as? String, isHex(token, count: 64),
           object["nonce"] as? String == nonce else { return nil }
-    return ScreenHostTicket(token: token, nonce: nonce)
+    var udp: ScreenUdpBinding?
+    if let any = object["bindIp"] {
+      guard let ip = any as? String, ScreenUdpBinding.parse(ip) != nil else { return nil }
+      udp = ScreenUdpBinding(bindIp: ip)
+    }
+    let ports = (object["udpPortMin"], object["udpPortMax"])
+    if ports.0 != nil || ports.1 != nil {
+      func port(_ v: Any?) -> UInt16? {
+        guard let n = v as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(), n.doubleValue == n.doubleValue.rounded(),
+              n.intValue >= 1, n.intValue <= 65535 else { return nil }
+        return UInt16(n.intValue)
+      }
+      guard let ip = udp?.bindIp, let lo = port(ports.0), let hi = port(ports.1), lo <= hi else { return nil }
+      udp = ScreenUdpBinding(bindIp: ip, portMin: lo, portMax: hi)
+    }
+    return ScreenHostTicket(token: token, nonce: nonce, udp: udp)
   }
 
   static func ownerOnlyDirectory(_ path: String) -> Bool {

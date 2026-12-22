@@ -1,10 +1,14 @@
 // screen_host_run: the screen host on its own, for tests and manual checks.
 //   screen_host_run [--state-dir DIR] [--seconds N] [--codec auto|hevc|h264]
+//                   [--udp-bind IP] [--udp-ports MIN-MAX]
+// --udp-bind offers UDP media on that address to every ticket, loopback
+// included (tests; tickets from screen arm carry their own bindIp).
 // Without --state-dir it reads the folder from "<exe>.state-dir" next to the
 // executable (a test stand-in for the Hook App, started with no arguments).
 // Must run in the signed-in desktop session.
 #include <windows.h>
 
+#include <cwchar>
 #include <fstream>
 #include <string>
 
@@ -22,7 +26,18 @@ int wmain(int argc, wchar_t** argv) {
     if (a == L"--state-dir" && i + 1 < argc) stateDir = argv[++i];
     else if (a == L"--seconds" && i + 1 < argc) seconds = _wtoi(argv[++i]);
     else if (a == L"--stats" && i + 1 < argc) statsPath = argv[++i];
-    else if (a == L"--codec" && i + 1 < argc) {
+    else if (a == L"--udp-bind" && i + 1 < argc) {
+      const std::wstring ip = argv[++i];
+      for (wchar_t c : ip) o.udpOverride.bindIp += c < 0x80 ? static_cast<char>(c) : '?';  // a literal is ASCII
+      uint8_t raw[16];
+      size_t n = 0;
+      if (!shs::ParseIpLiteral(o.udpOverride.bindIp, raw, &n)) return 2;
+    } else if (a == L"--udp-ports" && i + 1 < argc) {
+      unsigned lo = 0, hi = 0;
+      if (swscanf_s(argv[++i], L"%u-%u", &lo, &hi) != 2 || lo < 1 || hi > 65535 || lo > hi) return 2;
+      o.udpOverride.portMin = static_cast<uint16_t>(lo);
+      o.udpOverride.portMax = static_cast<uint16_t>(hi);
+    } else if (a == L"--codec" && i + 1 < argc) {
       const std::wstring c = argv[++i];
       o.codec = c == L"hevc" ? shs::CodecPreference::kHevc
                 : c == L"h264" ? shs::CodecPreference::kH264

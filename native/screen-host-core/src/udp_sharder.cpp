@@ -336,6 +336,18 @@ void SequenceGate::Push(CompletedFrame f, int64_t nowUs) {
   pending_[seq] = Pending{std::move(f), nowUs};
 }
 
+void SequenceGate::NoteDecoded(uint32_t frameSeq) {
+  if (started_ && static_cast<int32_t>(frameSeq - lastDecoded_) <= 0) return;
+  lastDecoded_ = frameSeq;
+  started_ = true;
+  waiting_ = false;
+  while (!pending_.empty() && static_cast<int32_t>(pending_.begin()->first - frameSeq) <= 0) {
+    pending_.erase(pending_.begin());
+    ++discarded_;
+  }
+  while (!lost_.empty() && static_cast<int32_t>(lost_.begin()->first - frameSeq) <= 0) lost_.erase(lost_.begin());
+}
+
 void SequenceGate::MarkLost(uint32_t frameSeq) {
   if (!started_ || static_cast<int32_t>(frameSeq - lastDecoded_) > 0) lost_[frameSeq] = true;
 }

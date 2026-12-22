@@ -39,18 +39,26 @@ add_library(screen_host_core STATIC
   src/udp_pacer.cpp
   src/udp_rate.cpp
   src/udp_session.cpp
+  src/udp_socket.cpp
   src/shs_udp.cpp
 )
 target_include_directories(screen_host_core PUBLIC include)
 target_compile_features(screen_host_core PUBLIC cxx_std_20)
 target_compile_options(screen_host_core PRIVATE ${SCREEN_HOST_CORE_WARNINGS})
 target_compile_definitions(screen_host_core PRIVATE ${SCREEN_HOST_CORE_DEFINES})
+find_package(Threads REQUIRED)
+# The UDP media socket's receive thread; Winsock and the system RNG on Windows.
+target_link_libraries(screen_host_core PUBLIC Threads::Threads)
+if(WIN32)
+  target_link_libraries(screen_host_core PUBLIC ws2_32 bcrypt)
+endif()
 
 if(SCREEN_HOST_CORE_BUILD_TOOLS)
-  find_package(Threads REQUIRED)
 
   # The probe's logic as a library, so the tests drive it against a mock host.
-  add_library(screen_e2e_probe_lib STATIC tools/probe_net.cpp tools/e2e_probe.cpp)
+  # The loopback host (the real Session and UDP socket, synthetic video) is
+  # in it too, for the UDP end-to-end tests and screen_udp_loopback_host.
+  add_library(screen_e2e_probe_lib STATIC tools/probe_net.cpp tools/e2e_probe.cpp tools/loopback_host.cpp)
   target_include_directories(screen_e2e_probe_lib PUBLIC tools)
   target_link_libraries(screen_e2e_probe_lib PUBLIC screen_host_core)
   target_compile_options(screen_e2e_probe_lib PRIVATE ${SCREEN_HOST_CORE_WARNINGS})
@@ -62,6 +70,11 @@ if(SCREEN_HOST_CORE_BUILD_TOOLS)
   add_executable(screen_e2e_probe tools/screen_e2e_probe.cpp)
   target_link_libraries(screen_e2e_probe PRIVATE screen_e2e_probe_lib)
   target_compile_options(screen_e2e_probe PRIVATE ${SCREEN_HOST_CORE_WARNINGS})
+
+  # A host to run screen_e2e_probe --udp against on any machine.
+  add_executable(screen_udp_loopback_host tools/screen_udp_loopback_host.cpp)
+  target_link_libraries(screen_udp_loopback_host PRIVATE screen_e2e_probe_lib)
+  target_compile_options(screen_udp_loopback_host PRIVATE ${SCREEN_HOST_CORE_WARNINGS})
 
   enable_testing()
   add_executable(screen_host_core_tests
@@ -79,6 +92,8 @@ if(SCREEN_HOST_CORE_BUILD_TOOLS)
     tests/test_udp_mtu_and_pacing.cpp
     tests/test_fec_nack_loss_sim.cpp
     tests/test_delay_gradient_ssh_coexistence.cpp
+    tests/test_udp_host_session.cpp
+    tests/test_udp_e2e.cpp
   )
   # The golden vectors the iOS client checks byte for byte.
   target_compile_definitions(screen_host_core_tests PRIVATE
@@ -114,4 +129,6 @@ if(SCREEN_HOST_CORE_BUILD_TOOLS)
   # The CLI itself: usage on --help, and a JSON failure line when nothing listens.
   add_test(NAME screen_e2e_probe_help COMMAND screen_e2e_probe --help)
   set_tests_properties(screen_e2e_probe_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: screen_e2e_probe")
+  add_test(NAME screen_udp_loopback_host_help COMMAND screen_udp_loopback_host --help)
+  set_tests_properties(screen_udp_loopback_host_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: screen_udp_loopback_host")
 endif()

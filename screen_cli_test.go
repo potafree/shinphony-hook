@@ -28,6 +28,7 @@ type fakeScreenOS struct {
 	launched  int
 	startedAt time.Time // start time of testScreenPID; zero = no such process
 	onLaunch  func(stateDir string)
+	env       map[string]string // the CLI's environment (SSH_CONNECTION, ...); never the test's own
 }
 
 func screenTestEnv(t *testing.T, f *fakeScreenOS) screenEnv {
@@ -65,6 +66,7 @@ func screenTestEnv(t *testing.T, f *fakeScreenOS) screenEnv {
 			}
 			return time.Time{}, false
 		},
+		getenv:  func(k string) string { return f.env[k] },
 		ackWait: 2 * time.Second,
 		poll:    5 * time.Millisecond,
 	}

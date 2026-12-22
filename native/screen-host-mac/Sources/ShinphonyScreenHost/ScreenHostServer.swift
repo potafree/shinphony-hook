@@ -13,7 +13,7 @@ public final class ScreenHostServer {
   private let inputBlocked: (() -> Bool)?
   private let queue = DispatchQueue(label: "shinphony.screen-host.server")
   private var listener: NWListener?
-  private var armed: (token: String, expires: Date)?
+  private var armed: (token: String, expires: Date, udp: ScreenUdpBinding?)?
   private var nonces: [String] = []
   private var binding = 0
   private var session: (ScreenHostSession, NWConnection)?
@@ -28,15 +28,22 @@ public final class ScreenHostServer {
 
   /// Arms the client's [token] (single use) from a ticket handoff; false if the nonce was
   /// seen before.
-  public func arm(token: String, nonce: String) -> Bool {
+  /// [udp]: the ticket's bindIp, for the session's UDP media socket.
+  public func arm(token: String, nonce: String) -> Bool { arm(token: token, nonce: nonce, udp: nil) }
+
+  public func arm(token: String, nonce: String, udp: ScreenUdpBinding?) -> Bool {
     queue.sync {
       guard !nonces.contains(nonce) else { return false }
       nonces.append(nonce)
       if nonces.count > 256 { nonces.removeFirst(nonces.count - 256) }
-      armed = (token, Date().addingTimeInterval(armTTL))
+      armed = (token, Date().addingTimeInterval(armTTL), udpOverride ?? udp)
       return true
     }
   }
+
+  /// The UDP media binding for every ticket instead of the ticket's own
+  /// (loopback tests); nil: the ticket's.
+  public var udpOverride: ScreenUdpBinding?
 
   /// Seconds a new connection has to send its Hello.
   public var helloTimeout: TimeInterval = 5
@@ -144,6 +151,10 @@ public final class ScreenHostServer {
           guard let armed = self.armed, Date() < armed.expires, ScreenHostToken.matches(armed.token, given)
           else { return .auth }
           guard self.session == nil, let session = box.session else { return .busy }
+          if let udp = armed.udp {
+            // authorize runs on the session's queue, before Welcome.
+            session.openUdp = { deliver in ScreenSocketUdpLink.open(udp, deliver: deliver) }
+          }
           self.armed = nil
           box.accepted = true
           self.release(box.pending); box.pending = false

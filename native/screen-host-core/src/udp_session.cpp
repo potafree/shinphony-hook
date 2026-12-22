@@ -84,6 +84,7 @@ void HostSession::OnFeedback(const MediaFeedback& fb, int64_t nowUs) {
   rf.ackSeq = fb.ackSeq;
   rate_.OnFeedback(nowUs, rf);
   if (fb.sshRttMs) lastRttMs_ = fb.sshRttMs;
+  if (static_cast<int32_t>(fb.lastDecodedFrameSeq - lastDecoded_) > 0) lastDecoded_ = fb.lastDecodedFrameSeq;
   pacer_.SetTargetBps(rate_.totalWireBps());
   pacer_.SetAckedReceiveBps(rf.receivedBps);
   if (fb.flags & kFeedbackKeyframeRequest) keyframeAsked_ = true;
@@ -108,8 +109,15 @@ bool HostSession::Activate(uint64_t probeNonce, uint32_t pathToken) {
                   static_cast<uint8_t>(probe_.token >> 8), static_cast<uint8_t>(probe_.token)};
   if (!ConstantTimeEqual(a, b, 4)) return false;
   peer_ = probe_.from;
+  if (!validated_) rate_.RestartWatchdog();
   validated_ = true;
   return true;
+}
+
+void HostSession::Deactivate() {
+  validated_ = false;
+  pacer_.Clear();
+  rate_.RestartWatchdog();
 }
 
 bool HostSession::SubmitFrame(const FrameInfo& frame, const uint8_t* envelope, size_t len, int64_t /*nowUs*/) {
@@ -293,6 +301,7 @@ size_t ClientSession::MakeFeedback(int64_t nowUs, int sshRttMs, uint8_t* out) {
   }
   repeatNacks_.swap(keep);
   const size_t n = std::min(kMaxNacks - f.nacks.size(), pendingNacks_.size());
+  nacksSent_ += f.nacks.size() + n;
   for (size_t i = 0; i < n; ++i) {
     f.nacks.push_back(pendingNacks_[i]);
     repeatNacks_.emplace_back(pendingNacks_[i], nowUs);

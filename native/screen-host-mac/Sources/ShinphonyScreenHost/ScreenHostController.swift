@@ -14,6 +14,8 @@ public protocol ScreenHostServing: AnyObject {
   func start()
   func stop()
   func arm(token: String, nonce: String) -> Bool
+  /// With the ticket's UDP binding (bindIp); fakes may ignore it.
+  func arm(token: String, nonce: String, udp: ScreenUdpBinding?) -> Bool
   /// The Mac's desktop for the session now and the ones to come (0x8E).
   func setDesktop(_ state: ScreenHostDesktopState)
 }
@@ -21,6 +23,7 @@ public protocol ScreenHostServing: AnyObject {
 public extension ScreenHostServing {
   func setDesktop(_ state: ScreenHostDesktopState) {}
   var hasSession: Bool { false }
+  func arm(token: String, nonce: String, udp: ScreenUdpBinding?) -> Bool { arm(token: token, nonce: nonce) }
 }
 
 extension ScreenHostServer: ScreenHostServing {}
@@ -201,6 +204,7 @@ public final class ScreenHostController {
     let port = server?.listeningPort ?? 0
     let fields: [String: Any] = [
       "v": 1,
+      "udp": 1,  // takes a ticket's bindIp (UDP media v1)
       "pid": Int(getpid()),
       "startedAt": startedAt,
       "enabled": autostart.enabled,
@@ -226,7 +230,7 @@ public final class ScreenHostController {
     guard environment.screenRecording() else { return .refused(.permissionMissing) }
     guard !environment.locked() else { return .refused(.locked) }
     startServer()
-    return server?.arm(token: ticket.token, nonce: ticket.nonce) == true ? .ok : nil
+    return server?.arm(token: ticket.token, nonce: ticket.nonce, udp: ticket.udp) == true ? .ok : nil
   }
 
   private func startServer() {

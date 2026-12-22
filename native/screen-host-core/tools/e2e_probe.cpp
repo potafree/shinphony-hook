@@ -5,12 +5,19 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <istream>
 #include <ostream>
 
+#include <memory>
+#include <set>
+
 #include "probe_net.h"
 #include "screen_host/protocol.h"
+#include "screen_host/ticket.h"
+#include "screen_host/udp_session.h"
+#include "screen_host/udp_socket.h"
 #include "screen_host/video_math.h"
 
 namespace shs::probe {
@@ -61,6 +68,34 @@ Summary Summarize(std::vector<double> values) {
 }
 
 uint16_t Clamp16(int v) { return static_cast<uint16_t>(std::clamp(v, 0, 65535)); }
+
+// The probe's UDP media client (--udp).
+struct UdpClient {
+  std::unique_ptr<shs::udp::ClientSession> session;
+  shs::udp::UdpSocket socket;
+  shs::udp::Endpoint host;
+  uint64_t sessionId = 0;
+  uint64_t nonce = 0;
+  int64_t offerAt = -1, firstProbeAt = -1;
+  int probesSent = 0;
+  bool gaveUp = false, activated = false, active = false;
+  int64_t lastRx = -1, nextFeedback = 0;
+  bool dropping = false;
+  int64_t dropStartedAt = -1;
+  uint64_t rng = 1;
+  double Uniform() {  // xorshift64*, the same on every platform
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return static_cast<double>((rng * 0x2545F4914F6CDD1Dull) >> 11) / static_cast<double>(1ull << 53);
+  }
+};
+
+constexpr int64_t kProbeTimes[3] = {0, 80'000, 160'000};
+constexpr int64_t kProbeGiveUpUs = 250'000;
+constexpr int64_t kUdpSilenceUs = 600'000;
+constexpr int64_t kFeedbackEveryUs = 50'000;
+constexpr int64_t kTcpFeedbackEveryUs = 250'000;
 
 }  // namespace
 
@@ -121,6 +156,70 @@ Result Run(const Options& o) {
   HostReader reader;
   std::vector<uint8_t> buf(64 * 1024);
 
+  // UDP media.
+  r.udpAsked = o.udp;
+  UdpClient u;
+  u.rng = o.udpSeed ? o.udpSeed : 1;
+  int64_t nextTcpFeedback = -1;
+  uint64_t tcpVideoBytes = 0;
+  uint32_t lastSeq = 0;  // the newest frame_seq seen, either path
+  std::set<uint32_t> seqs;
+  double lastPongMs = 0;
+  auto noteSeq = [&](uint32_t seq) {
+    if (!seqs.insert(seq).second) {
+      ++r.udp.duplicates;
+      return false;
+    }
+    if (static_cast<int32_t>(seq - lastSeq) > 0) lastSeq = seq;
+    return true;
+  };
+  // A frame from either path, after the duplicate check.
+  auto onFrame = [&](int64_t arrival, const int64_t* capture, bool key, size_t bytes) {
+    ++r.frames;
+    r.keyframes += key ? 1 : 0;
+    r.videoBytes += bytes;
+    if (capture) latency.push_back(static_cast<double>(arrival - *capture) / 1000.0);
+    if (lastArrival >= 0) {
+      const double gap = static_cast<double>(arrival - lastArrival) / 1000.0;
+      gaps.push_back(gap);
+      r.gapsOver100Ms += gap > 100 ? 1 : 0;
+      r.gapsOver500Ms += gap > 500 ? 1 : 0;
+    }
+    if (firstArrival < 0) {
+      firstArrival = arrival;
+      r.firstFrameMs = msSince(arrival, t0);
+    }
+    lastArrival = arrival;
+    if (pausedAt >= 0 && arrival >= pausedAt + 250'000 && (resumedAt < 0 || arrival < resumedAt)) {
+      r.bytesWhilePaused += bytes;
+    }
+    if (key) {
+      if (resumedAt >= 0 && r.resumeKeyframeMs < 0) r.resumeKeyframeMs = msSince(arrival, resumedAt);
+      if (keyframeWait) {
+        r.requestedKeyframeMs = msSince(arrival, keyframeAskedAt);
+        keyframeWait = false;
+      }
+      for (size_t i = 0; i < r.regions.size(); ++i) {
+        if (r.regions[i].regionMs >= 0 && r.regions[i].keyframeMs < 0) {
+          r.regions[i].keyframeMs = msSince(arrival, regionState[i].askedAt);
+        }
+      }
+    }
+  };
+  auto sendUdp = [&](const uint8_t* d, size_t n) {
+    if (n && !u.dropping && u.socket.open()) u.socket.SendTo(u.host, d, n);
+  };
+  auto fallBack = [&](bool tellHost) {
+    if (!u.active) return;
+    u.active = false;
+    ++r.udp.fallbacks;
+    if (tellHost) {
+      send(p::UdpDeactivate{u.sessionId, u.session->gate().lastDecoded() > lastSeq ? u.session->gate().lastDecoded()
+                                                                                    : lastSeq,
+                            static_cast<uint8_t>(p::UdpReason::kTimeout)});
+    }
+  };
+
   while (!byeSeen && !closed && !protocolError && !sendFailed) {
     const int64_t now = NowMicros();
     if (now >= end) break;
@@ -167,7 +266,84 @@ Result Run(const Options& o) {
       r.clipboardSent = true;
     }
 
-    const int waitMs = static_cast<int>(std::clamp<int64_t>((end - now) / 1000, 1, 5));
+    if (u.session) {
+      if (o.udpDropAt >= 0 && !u.dropping && t >= o.udpDropAt * 1000) {
+        u.dropping = true;
+        u.dropStartedAt = now;
+      }
+      // Probes at 0, 80 and 160 ms; given up at 250 ms.
+      if (!u.activated && !u.gaveUp) {
+        while (u.probesSent < 3 && now >= u.offerAt + kProbeTimes[u.probesSent]) {
+          uint8_t dg[shs::udp::kMaxDatagram];
+          sendUdp(dg, u.session->MakeProbe(u.nonce, now, dg));
+          if (u.firstProbeAt < 0) u.firstProbeAt = now;
+          ++u.probesSent;
+        }
+        if (now - u.offerAt > kProbeGiveUpUs) {
+          u.gaveUp = true;
+          u.socket.Close();
+        }
+      }
+      // Datagrams.
+      for (int k = 0; k < 256 && u.socket.open(); ++k) {
+        uint8_t dg[2048];
+        shs::udp::Endpoint from;
+        const int m = u.socket.Recv(dg, sizeof dg, &from, 0);
+        if (m <= 0) break;
+        if (u.dropping || (o.udpLossPercent > 0 && u.Uniform() * 100 < o.udpLossPercent)) {
+          ++r.udp.datagramsDropped;
+          continue;
+        }
+        ++r.udp.datagramsIn;
+        const int64_t at = NowMicros();
+        const auto ev = u.session->Receive(dg, static_cast<size_t>(m), at);
+        if (ev == shs::udp::ClientSession::Event::kDropped) continue;
+        u.lastRx = at;
+        if (ev == shs::udp::ClientSession::Event::kShard && !u.activated) ++r.udp.videoBeforeActivate;
+        if (ev == shs::udp::ClientSession::Event::kProbeAck && !u.activated && u.session->probeAck()) {
+          const auto& ack = *u.session->probeAck();
+          send(p::UdpActivate{u.sessionId, 1, ack.probeNonce, ack.pathToken});
+          u.activated = u.active = r.udp.active = true;
+          r.udp.probeAckMs = msSince(at, u.firstProbeAt);
+        }
+      }
+      if (u.active) {
+        if (lastPongMs > 0) u.session->SetRttMs(static_cast<int>(lastPongMs + 0.5));
+        const int64_t at = NowMicros();
+        for (const auto& f : u.session->TakeDecodable(at)) {
+          if (!noteSeq(f.frameSeq)) continue;
+          const auto view = shs::udp::SplitFrameEnvelope(f.flags, f.envelope.data(), f.envelope.size());
+          if (!view) continue;
+          ++r.udp.framesUdp;
+          if (r.udp.upgradeMs < 0) r.udp.upgradeMs = msSince(at, u.offerAt);
+          onFrame(at, nullptr, (f.flags & shs::udp::kFlagKeyframe) != 0, view->sampleLen);
+          if (view->meta) {
+            for (const auto& ps : view->meta->parameterSets) dumpNal(ps.data(), ps.size());
+          }
+          size_t i = 0;
+          while (dump.is_open() && i + 4 <= view->sampleLen) {
+            const uint8_t* q = view->sample + i;
+            const size_t l = (size_t{q[0]} << 24) | (size_t{q[1]} << 16) | (size_t{q[2]} << 8) | q[3];
+            if (i + 4 + l > view->sampleLen) break;
+            dumpNal(q + 4, l);
+            i += 4 + l;
+          }
+        }
+        if (!u.dropping && (at >= u.nextFeedback || u.session->HasUrgentFeedback(at))) {
+          uint8_t dg[shs::udp::kMaxDatagram];
+          sendUdp(dg, u.session->MakeFeedback(at, static_cast<int>(lastPongMs + 0.5), dg));
+          u.nextFeedback = at + kFeedbackEveryUs;
+        }
+        // 600 ms without a valid datagram: back to SSH.
+        if (at - u.lastRx > kUdpSilenceUs) fallBack(true);
+      }
+      if (nextTcpFeedback >= 0 && now >= nextTcpFeedback) {
+        send(p::TcpMediaFeedback{lastSeq, tcpVideoBytes, 0, 0});
+        nextTcpFeedback = now + kTcpFeedbackEveryUs;
+      }
+    }
+    const int waitMs =
+        u.session ? 1 : static_cast<int>(std::clamp<int64_t>((end - now) / 1000, 1, 5));
     const int n = s.Recv(buf.data(), buf.size(), waitMs);
     if (n == -1) continue;
     if (n <= 0) {
@@ -194,7 +370,39 @@ Result Run(const Options& o) {
           }
           break;
         case 0x81:  // Pong
-          if (pl.size() == 8) pongs.push_back(static_cast<double>(arrival - static_cast<int64_t>(U64(pl, 0))) / 1000.0);
+          if (pl.size() == 8) {
+            lastPongMs = static_cast<double>(arrival - static_cast<int64_t>(U64(pl, 0))) / 1000.0;
+            pongs.push_back(lastPongMs);
+          }
+          break;
+        case 0x90:  // UdpOffer
+          if (pl.size() == 47) {
+            r.udp.offered = true;
+            r.udp.port = U16(pl, 2);
+            if (!o.udp || u.session || U16(pl, 0) != p::kUdpVersion) break;
+            uint8_t hostIp[16];
+            size_t hostLen = 0;
+            if (!shs::ParseIpLiteral(o.host, hostIp, &hostLen)) break;
+            const uint8_t any[16] = {};
+            if (!u.socket.Open(any, hostLen)) break;
+            std::memcpy(u.host.ip.data(), hostIp, hostLen);
+            u.host.ipLen = static_cast<uint8_t>(hostLen);
+            u.host.port = U16(pl, 2);
+            u.sessionId = U64(pl, 4);
+            u.session = std::make_unique<shs::udp::ClientSession>(pl.data() + 12, u.sessionId);
+            u.nonce = (static_cast<uint64_t>(arrival) << 16) ^ 0x5D1F;
+            u.offerAt = arrival;
+            u.nextFeedback = arrival;
+            // TcpMediaFeedback right away: this client speaks UDP control,
+            // so VideoFrame carries frame_seq from now on.
+            nextTcpFeedback = arrival;
+          }
+          break;
+        case 0x91:  // UdpDeactivate from the host
+          if (pl.size() == 13) {
+            ++r.udp.hostDeactivates;
+            fallBack(false);
+          }
           break;
         case 0x82:  // VideoFormat
           if (pl.size() >= 2) {
@@ -210,38 +418,21 @@ Result Run(const Options& o) {
         case 0x83: {  // VideoFrame
           if (pl.size() < 9) break;
           const int64_t capture = static_cast<int64_t>(U64(pl, 0));
-          const bool key = pl[8] & 1;
-          ++r.frames;
-          r.keyframes += key ? 1 : 0;
-          r.videoBytes += pl.size() - 9;
-          latency.push_back(static_cast<double>(arrival - capture) / 1000.0);
-          if (lastArrival >= 0) {
-            const double gap = static_cast<double>(arrival - lastArrival) / 1000.0;
-            gaps.push_back(gap);
-            r.gapsOver100Ms += gap > 100 ? 1 : 0;
-            r.gapsOver500Ms += gap > 500 ? 1 : 0;
+          const bool key = pl[8] & p::kFrameKeyframe;
+          size_t head = 9;
+          if (pl[8] & p::kFrameHasSeq) {
+            if (pl.size() < 13) break;
+            head = 13;
+            if (!noteSeq(U32(pl, 9))) break;
+            if (u.session) u.session->NoteDecoded(U32(pl, 9));
           }
-          if (firstArrival < 0) {
-            firstArrival = arrival;
-            r.firstFrameMs = at;
+          tcpVideoBytes += pl.size() - head;
+          if (o.udp && r.udp.offered) ++r.udp.framesTcp;
+          if (u.dropStartedAt >= 0 && r.udp.fallbackMs < 0 && arrival > u.dropStartedAt) {
+            r.udp.fallbackMs = msSince(arrival, u.dropStartedAt);
           }
-          lastArrival = arrival;
-          if (pausedAt >= 0 && arrival >= pausedAt + 250'000 && (resumedAt < 0 || arrival < resumedAt)) {
-            r.bytesWhilePaused += pl.size() - 9;
-          }
-          if (key) {
-            if (resumedAt >= 0 && r.resumeKeyframeMs < 0) r.resumeKeyframeMs = msSince(arrival, resumedAt);
-            if (keyframeWait) {
-              r.requestedKeyframeMs = msSince(arrival, keyframeAskedAt);
-              keyframeWait = false;
-            }
-            for (size_t i = 0; i < r.regions.size(); ++i) {
-              if (r.regions[i].regionMs >= 0 && r.regions[i].keyframeMs < 0) {
-                r.regions[i].keyframeMs = msSince(arrival, regionState[i].askedAt);
-              }
-            }
-          }
-          size_t i = 9;
+          onFrame(arrival, &capture, key, pl.size() - head);
+          size_t i = head;
           while (dump.is_open() && i + 4 <= pl.size()) {
             const size_t l = U32(pl, i);
             if (i + 4 + l > pl.size()) break;
@@ -310,6 +501,17 @@ Result Run(const Options& o) {
   }
   const int64_t finished = NowMicros();
   s.Close();
+  r.udp.activeAtEnd = u.active;
+  if (u.session) {
+    r.udp.fecRecovered = u.session->reassembler().fecRecoveredBlocks();
+    r.udp.nacksSent = u.session->nacksSent();
+    r.udp.lostFrames = u.session->lostFrames();
+    r.udp.forged = u.session->forged();
+  }
+  if (!seqs.empty()) {
+    const uint32_t lo = *seqs.begin(), hi = *seqs.rbegin();
+    r.udp.seqGaps = static_cast<int>(hi - lo + 1 - seqs.size());
+  }
   r.seconds = static_cast<double>(finished - t0) / 1e6;
 
   if (r.frames >= 2 && lastArrival > firstArrival) {
@@ -468,6 +670,24 @@ std::string ToJson(const Result& r) {
   j.Key("desktopState").Int(r.desktopState).Key("inputBlocked").Int(r.inputBlocked);
   j.Key("bye").Int(r.bye);
   if (!r.byeDetail.empty()) j.Key("byeDetail").Str(r.byeDetail);
+  if (r.udpAsked) {
+    const UdpResult& u = r.udp;
+    j.Key("udp").Open('{');
+    j.Key("offered").Bool(u.offered).Key("active").Bool(u.active).Key("activeAtEnd").Bool(u.activeAtEnd);
+    j.Key("port").Int(u.port).Key("upgradeMs").Num(u.upgradeMs).Key("probeAckMs").Num(u.probeAckMs);
+    j.Key("framesUdp").Int(u.framesUdp).Key("framesTcp").Int(u.framesTcp).Key("duplicates").Int(u.duplicates);
+    j.Key("seqGaps").Int(u.seqGaps);
+    j.Key("fecRecovered").Int(static_cast<long long>(u.fecRecovered));
+    j.Key("nacksSent").Int(static_cast<long long>(u.nacksSent));
+    j.Key("lostFrames").Int(static_cast<long long>(u.lostFrames));
+    j.Key("fallbacks").Int(u.fallbacks).Key("hostDeactivates").Int(u.hostDeactivates);
+    j.Key("fallbackMs").Num(u.fallbackMs);
+    j.Key("videoBeforeActivate").Int(static_cast<long long>(u.videoBeforeActivate));
+    j.Key("datagramsIn").Int(static_cast<long long>(u.datagramsIn));
+    j.Key("datagramsDropped").Int(static_cast<long long>(u.datagramsDropped));
+    j.Key("forged").Int(static_cast<long long>(u.forged));
+    j.Close('}');
+  }
   j.Key("types").Open('{');
   for (const auto& [type, count] : r.types) {
     char k[8];
@@ -497,6 +717,10 @@ constexpr const char* kUsage =
     "  --clipboard-at S TEXT  send Clipboard TEXT (sets the host's clipboard)\n"
     "  --region-at S X,Y,W,H  send RegionRequest (W 0: the whole picture); repeatable\n"
     "  --dump FILE            write the video as an Annex B stream\n"
+    "  --udp                  take the host's UdpOffer: probe, activate, video over UDP\n"
+    "  --udp-loss PCT         drop this share of arriving UDP datagrams (0-100)\n"
+    "  --udp-drop-at S        from S seconds on, no UDP datagram in or out (blackhole)\n"
+    "  --udp-seed N           seed for --udp-loss (default 1)\n"
     "The token never goes on the command line. Prints one JSON line; exit 0 ok,\n"
     "1 the run failed, 2 usage.\n";
 
@@ -600,6 +824,16 @@ int Main(int argc, const char* const* argv, std::istream& in, std::ostream& out,
       else o.regions.push_back(g);
     } else if (a == "--dump") {
       if (!next(&o.dumpPath)) bad = a;
+    } else if (a == "--udp") {
+      o.udp = true;
+    } else if (a == "--udp-loss") {
+      if (!next(&v) || !ParseDouble(v, &o.udpLossPercent) || o.udpLossPercent > 100) bad = a;
+    } else if (a == "--udp-drop-at") {
+      if (!next(&v) || !ParseDouble(v, &o.udpDropAt)) bad = a;
+    } else if (a == "--udp-seed") {
+      int seed = 0;
+      if (!next(&v) || !ParseInt(v, &seed, 1, 1'000'000'000)) bad = a;
+      else o.udpSeed = static_cast<uint64_t>(seed);
     } else {
       bad = a;
     }

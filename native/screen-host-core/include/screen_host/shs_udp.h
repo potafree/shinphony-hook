@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define SHS_UDP_ABI_VERSION 1
+#define SHS_UDP_ABI_VERSION 2
 #define SHS_UDP_MAX_DATAGRAM 1200
 #define SHS_UDP_KEY_SIZE 32
 
@@ -69,6 +69,7 @@ typedef struct shs_udp_stats {
   int path_validated;
   uint32_t queued_packets;
   uint64_t retransmitted;
+  uint32_t last_decoded_frame_seq; /* from the newest MEDIA_FEEDBACK (ABI 2) */
 } shs_udp_stats;
 
 int shs_udp_abi_version(void);
@@ -90,6 +91,10 @@ int shs_udp_host_receive(shs_udp_host* host, const uint8_t* data, size_t size, c
 /* The client's UdpActivate echo. 1 when it matches the newest probe: video
  * may now go to that probe's address (shs_udp_host_peer). */
 int shs_udp_host_activate(shs_udp_host* host, uint64_t probe_nonce, uint32_t path_token);
+/* Video went back to SSH (UdpDeactivate either way): nothing goes to the
+ * peer until the next activation, queued shards are dropped and the feedback
+ * watchdog starts over; the keys stay for a later probe (ABI 2). */
+void shs_udp_host_deactivate(shs_udp_host* host);
 /* The validated peer address; 0 before activation. ip needs 16 bytes. */
 int shs_udp_host_peer(const shs_udp_host* host, uint8_t ip[16], size_t* ip_size, uint16_t* port);
 

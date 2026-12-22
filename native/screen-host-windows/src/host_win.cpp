@@ -174,7 +174,7 @@ std::optional<TicketAck> ScreenHost::OnTicket(const Ticket& ticket) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!enabled_ || !server_) return TicketAck::kHostOff;
   if (options_.desktop() != "active") return TicketAck::kLocked;
-  gate_.ArmToken(ticket.token, NowMicros());
+  gate_.ArmToken(ticket.token, NowMicros(), options_.udpOverride.enabled() ? options_.udpOverride : ticket.udp);
   return TicketAck::kOk;
 }
 
@@ -200,7 +200,7 @@ std::string ScreenHost::StatusJson() {
   const HostStatus s = Status();
   char buf[512];
   std::snprintf(buf, sizeof buf,
-                "{\"v\":1,\"pid\":%lld,\"startedAt\":%lld,\"enabled\":%s,\"listening\":%s,\"port\":%d,"
+                "{\"v\":1,\"udp\":1,\"pid\":%lld,\"startedAt\":%lld,\"enabled\":%s,\"listening\":%s,\"port\":%d,"
                 "\"permissions\":{\"screen\":%s,\"input\":%s},\"desktop\":\"%s\",\"session\":%s}",
                 static_cast<long long>(s.pid), static_cast<long long>(s.startedAtMs), s.enabled ? "true" : "false",
                 s.listening ? "true" : "false", s.port, s.screenPermission ? "true" : "false",

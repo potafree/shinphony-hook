@@ -58,6 +58,9 @@ Client → host
 | 0x25 | RegionRequest | `u16 x`, `u16 y`, `u16 width`, `u16 height` in full-picture pixels; width 0 = the whole picture. Sent 400 ms after a zoom/pan settles when zoomed past 1.5x (visible part + 15 % margin, kept while it still covers the view and the view is at least 40 % of it) |
 | 0x26 | NetworkReport | `u16` RTT ms measured with Ping/Pong (every second while connected); the host keeps a send backlog of 2 x RTT (50-250 ms) |
 | 0x27 | CaretWatch | `u8 on`: the phone's keyboard is up (1) or down (0) |
+| 0x28 | UdpActivate | 22 B: `u64 session_id`, `u16 generation`, `u64 probe_nonce`, `u32 path_token` (echo of a PROBE_ACK; see UDP media) |
+| 0x29 | UdpDeactivate | 13 B: `u64 session_id`, `u32 last_decoded_frame_seq`, `u8 reason` (1 timeout, 2 loss, 3 path change, 4 user chose SSH) |
+| 0x2A | TcpMediaFeedback | 20 B: `u32 last_decoded_frame_seq`, `u64 acked_video_bytes`, `u32 received_kbps`, `i32 owd_gradient_us` |
 
 Host → client
 
@@ -66,7 +69,7 @@ Host → client
 | 0x80 | Welcome | `u16 version`, `u16 width`, `u16 height` (video size), `u8 codec` (1 HEVC, 2 H.264) |
 | 0x81 | Pong | the Ping's `u64` |
 | 0x82 | VideoFormat | `u8 codec`, `u8 count`, then `count` × (`u16 length`, parameter set NAL without start code): HEVC VPS, SPS, PPS; H.264 SPS, PPS. Sent before the first frame and whenever the format changes |
-| 0x83 | VideoFrame | `u64` host capture time µs (host clock, for host-side stats only), `u8 flags` (bit 0 keyframe), then the sample's NAL units, each prefixed with a `u32` length (AVCC/HVCC layout) |
+| 0x83 | VideoFrame | `u64` host capture time µs (host clock, for host-side stats only), `u8 flags` (bit 0 keyframe, bit 1 HAS_FRAME_SEQ), with HAS_FRAME_SEQ a `u32 frame_seq`, then the sample's NAL units, each prefixed with a `u32` length (AVCC/HVCC layout). HAS_FRAME_SEQ is set only after the client sent 0x28, 0x29 or 0x2A |
 | 0x84 | Clipboard | UTF-8 text |
 | 0x85 | Stats | `u32` target bit/s, `u16 width`, `u16 height`, `u8` refine QP cap (0 none), `u32` frames, `u32` refines, `u64` video bytes. After Welcome, then at most once a second and only when a field changed (nothing while idle) |
 | 0x86 | Accepted | empty. Sent at once after a `Hello` is accepted, before capture starts (capture can take over a second to start); the port scan takes it as "ours". `Welcome` follows |
@@ -79,6 +82,8 @@ Host → client
 | 0x8C | InputBlocked | `u8 blocked`: 1 when the host's injected input is dropped by the system because a window running with higher rights (an administrator's) has the focus; 0 when input reaches the desktop again. Sent on change: 0 only after a 1, never repeated, not while the desktop is not active (DesktopState covers that). The client can say "An administrator window is in front; input is blocked". Windows host: the foreground window's process runs at a higher integrity level than the host, or its token cannot be read; checked every 500 ms. macOS host: Secure Input is on (a password field, or a terminal with Secure Keyboard Entry), which swallows injected keys; checked every 500 ms. Linux host: the portal grant has no keyboard or pointer, or the compositor's EIS server revokes the input devices |
 | 0x8E | DesktopState | `u8 state`: 0 active, 1 locked (lock or sign-in screen), 2 secure (a UAC prompt or another secure desktop). Sent on every change: a state is never repeated, and active is sent only after a state that was not. When the desktop is not active at Hello, DesktopState follows Accepted at once and Welcome comes only once the desktop is active (nothing is captured before). While not active the host sends no video frames and drops Pointer, Scroll, Key, Text, Clipboard, KeyframeRequest, RegionRequest and CaretWatch (nothing is injected into a secure desktop); Timing heartbeats continue. Back to active: DesktopState 0, then a keyframe (or Welcome when nothing was captured yet). Linux host: logind's `LockedHint` or the ScreenSaver's `ActiveChanged` (locked only, never secure). Clients that do not know it skip it |
 | 0x8F | Bye | `u8 reason` (1 auth, 2 busy, 3 host stopped, 4 protocol error, 5 permission missing), UTF-8 detail; then close |
+| 0x90 | UdpOffer | 47 B: `u16 udp_version` (1), `u16 udp_port`, `u64 session_id`, `u8[32] master_secret`, `u16 max_udp_payload` (1200), `u8 flags` (bit 0: frames carry frame_seq). After Welcome and after Resume, only when the host bound a media socket |
+| 0x91 | UdpDeactivate | 13 B, as 0x29: the host went back to SSH (reason 1: no MEDIA_FEEDBACK for 600 ms) |
 
 ## Host behaviour
 
@@ -120,6 +125,35 @@ Host → client
   opens system dialogs on a client's request.
 - The Hook App remembers the user's switch and starts the host again at launch only when it was left on and Screen
   Recording is already allowed (preflight only, no prompt).
+
+## UDP media v1
+
+An optional fast path for video next to the SSH stream. Input, control, Region, VideoFormat and the fallback video
+stay on SSH; a client that skips 0x90 keeps everything on SSH as before. The datagram format (20-byte header as
+associated data, ChaCha20-Poly1305, FEC shards, MEDIA_FEEDBACK, HEARTBEAT) and the keys are in
+`native/screen-host-core/README.md` and `include/screen_host/udp_*.h`; the golden vectors are in
+`native/screen-host-core/test_vectors/udp_media_v1.json`.
+
+- Binding: the host opens a socket only for a ticket with `bindIp` ([screen-host.md](screen-host.md#ticket-and-ack)),
+  on that address only (never the wildcard), on the ticket's port range or an ephemeral port. Non-blocking, no
+  fragmentation (IP_DONTFRAG / IPV6_DONTFRAG / IP_PMTUDISC_DO where the system has it), DSCP 0. No `bindIp`, or no
+  free port: no UdpOffer.
+- Offer: fresh random keys and session id per offer, sent over SSH after Welcome and again after Resume. Pause and
+  the end of the session close the socket and zero the keys.
+- Path validation: the client sends PROBE_REQ datagrams; the host answers each valid one with exactly one PROBE_ACK
+  of the same size to the address it came from (no amplification) and sends no video until UdpActivate echoes the
+  newest probe's nonce and path token over SSH. Video then goes to that probe's address only.
+- One `frame_seq` for both paths, from 1. When the newest SSH frame went out without HAS_FRAME_SEQ at activation, the
+  first UDP frame is a keyframe (the client cannot place it otherwise).
+- Epochs: `format_epoch` is the number of VideoFormat messages sent (the first is 1), `region_epoch` the number of
+  Region messages sent (0 before any). A UDP keyframe carries Region and VideoFormat inline when either epoch moved
+  since activation or since the last inline copy; both still go over SSH.
+- Rate: while UDP is active the encoder follows the core's delay-gradient target (5 % hysteresis, capped by Settings'
+  max bit/s) and the refine boost is off while UDP loss is 1 % or more.
+- Fallback: no MEDIA_FEEDBACK for 600 ms, or UdpDeactivate from the client, sends video over SSH again within the
+  same session (no disconnect); the host sends 0x91 when it decided. When frames went missing (`frame_seq` past the
+  client's `last_decoded_frame_seq`) the next SSH frame is a keyframe. The socket and keys stay until Pause or the
+  end, so the client may probe again.
 
 ## Client behaviour
 

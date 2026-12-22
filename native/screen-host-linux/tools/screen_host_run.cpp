@@ -3,13 +3,15 @@
 //
 //   screen_host_run [--state-dir DIR] [--seconds N] [--codec auto|hevc|h264]
 //                   [--encoder auto|vaapi|openh264] [--synthetic WxH] [--fps N]
-//                   [--stats FILE]
+//                   [--stats FILE] [--udp-bind IP] [--udp-ports MIN-MAX]
 //   screen_host_run --grant [--state-dir DIR] [--parent-window ID]
 //
 // --grant asks for the portal's screen and input grant (a dialog on this
 // desktop; run it in the user's graphical session) and exits. Otherwise the
 // host runs until SIGINT/SIGTERM or N seconds, one per state folder.
 // --synthetic serves a test pattern instead of the screen (no portal).
+// --udp-bind offers UDP media on that address to every ticket, loopback
+// included (tests; tickets from screen arm carry their own bindIp).
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -39,6 +41,7 @@ void Usage(FILE* f) {
   std::fprintf(f,
                "usage: screen_host_run [--state-dir DIR] [--seconds N] [--codec auto|hevc|h264]\n"
                "                       [--encoder auto|vaapi|openh264] [--synthetic WxH] [--fps N] [--stats FILE]\n"
+               "                       [--udp-bind IP] [--udp-ports MIN-MAX]\n"
                "       screen_host_run --grant [--state-dir DIR] [--parent-window ID]\n");
 }
 
@@ -73,6 +76,22 @@ int main(int argc, char** argv) {
         Usage(stderr);
         return 2;
       }
+    } else if (a == "--udp-bind") {
+      o.udpOverride.bindIp = next();
+      uint8_t ip[16];
+      size_t n = 0;
+      if (!shs::ParseIpLiteral(o.udpOverride.bindIp, ip, &n)) {
+        Usage(stderr);
+        return 2;
+      }
+    } else if (a == "--udp-ports") {
+      unsigned lo = 0, hi = 0;
+      if (std::sscanf(next().c_str(), "%u-%u", &lo, &hi) != 2 || lo < 1 || hi > 65535 || lo > hi) {
+        Usage(stderr);
+        return 2;
+      }
+      o.udpOverride.portMin = static_cast<uint16_t>(lo);
+      o.udpOverride.portMax = static_cast<uint16_t>(hi);
     } else if (a == "--codec") {
       const std::string c = next();
       o.codec = c == "hevc" ? shs::CodecPreference::kHevc

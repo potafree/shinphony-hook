@@ -164,6 +164,32 @@ bool Decode(uint8_t type, const uint8_t* data, size_t size, ClientMessage* out, 
     case 0x27:
       *out = CaretWatch{r.u8() != 0};
       break;
+    case 0x28: {
+      UdpActivate m;
+      m.sessionId = r.u64();
+      m.generation = r.u16();
+      m.probeNonce = r.u64();
+      m.pathToken = r.u32();
+      *out = m;
+      break;
+    }
+    case 0x29: {
+      UdpDeactivate m;
+      m.sessionId = r.u64();
+      m.lastDecodedFrameSeq = r.u32();
+      m.reason = r.u8();
+      *out = m;
+      break;
+    }
+    case 0x2A: {
+      TcpMediaFeedback m;
+      m.lastDecodedFrameSeq = r.u32();
+      m.ackedVideoBytes = r.u64();
+      m.receivedKbps = r.u32();
+      m.owdGradientUs = static_cast<int32_t>(r.u32());
+      *out = m;
+      break;
+    }
     default:
       *known = false;
       return true;
@@ -231,9 +257,16 @@ Bytes EncodeClient(const ClientMessage& message) {
           return Writer(0x25).u16(m.x).u16(m.y).u16(m.width).u16(m.height).done();
         } else if constexpr (std::is_same_v<T, NetworkReport>) {
           return Writer(0x26).u16(m.rttMillis).done();
-        } else {
-          static_assert(std::is_same_v<T, CaretWatch>);
+        } else if constexpr (std::is_same_v<T, CaretWatch>) {
           return Writer(0x27).u8(m.on ? 1 : 0).done();
+        } else if constexpr (std::is_same_v<T, UdpActivate>) {
+          return Writer(0x28).u64(m.sessionId).u16(m.generation).u64(m.probeNonce).u32(m.pathToken).done();
+        } else if constexpr (std::is_same_v<T, UdpDeactivate>) {
+          return Writer(0x29).u64(m.sessionId).u32(m.lastDecodedFrameSeq).u8(m.reason).done();
+        } else {
+          static_assert(std::is_same_v<T, TcpMediaFeedback>);
+          return Writer(0x2A).u32(m.lastDecodedFrameSeq).u64(m.ackedVideoBytes).u32(m.receivedKbps)
+              .u32(static_cast<uint32_t>(m.owdGradientUs)).done();
         }
       },
       message);
@@ -255,7 +288,21 @@ Bytes VideoFormat(Codec codec, const std::vector<Bytes>& parameterSets) {
 }
 
 Bytes VideoFrame(uint64_t captureMicros, bool keyframe, const uint8_t* sample, size_t size) {
-  return Writer(0x83).u64(captureMicros).u8(keyframe ? 1 : 0).bytes(sample, size).done();
+  return Writer(0x83).u64(captureMicros).u8(keyframe ? kFrameKeyframe : 0).bytes(sample, size).done();
+}
+
+Bytes VideoFrame(uint64_t captureMicros, bool keyframe, uint32_t frameSeq, const uint8_t* sample, size_t size) {
+  const uint8_t flags = static_cast<uint8_t>((keyframe ? kFrameKeyframe : 0) | kFrameHasSeq);
+  return Writer(0x83).u64(captureMicros).u8(flags).u32(frameSeq).bytes(sample, size).done();
+}
+
+Bytes UdpOffer(const UdpOfferInfo& o) {
+  return Writer(0x90).u16(o.udpVersion).u16(o.port).u64(o.sessionId).bytes(o.masterSecret.data(), o.masterSecret.size())
+      .u16(o.maxUdpPayload).u8(o.flags).done();
+}
+
+Bytes HostUdpDeactivate(uint64_t sessionId, uint32_t lastDecodedFrameSeq, UdpReason reason) {
+  return Writer(0x91).u64(sessionId).u32(lastDecodedFrameSeq).u8(static_cast<uint8_t>(reason)).done();
 }
 
 Bytes HostClipboard(const std::string& text) { return Writer(0x84).str(text).done(); }

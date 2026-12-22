@@ -163,6 +163,9 @@ class SequenceGate {
   explicit SequenceGate(int64_t reorderDeadlineUs = 250'000) : deadlineUs_(reorderDeadlineUs) {}
   void Push(CompletedFrame f, int64_t nowUs);
   void MarkLost(uint32_t frameSeq);
+  // A frame the decoder got another way (over SSH, which is reliable and in
+  // order): later UDP frames follow it, older ones are dropped.
+  void NoteDecoded(uint32_t frameSeq);
   // Frames to decode now, in order. inProgress (optional) says whether a
   // missing frame is still being reassembled; such a frame is not given up
   // on the reorder deadline (the reassembler expires it instead).

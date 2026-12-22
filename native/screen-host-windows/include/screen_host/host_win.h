@@ -16,6 +16,7 @@
 #include "screen_host/server_config.h"
 #include "screen_host/session_deps.h"
 #include "screen_host/ticket.h"
+#include "screen_host/ticket.h"
 
 namespace shs {
 
@@ -56,6 +57,9 @@ class ScreenHost {
     std::function<std::string()> desktop = ConsoleDesktopName;
     // Per session pipeline and input; empty = the Windows ones (tests replace it).
     SessionDepsFactory sessionDeps;
+    // The UDP media socket for every ticket instead of the ticket's own
+    // bindIp (screen_host_run --udp-bind, loopback tests); empty: the ticket's.
+    UdpBinding udpOverride;
   };
 
   explicit ScreenHost(Options options);

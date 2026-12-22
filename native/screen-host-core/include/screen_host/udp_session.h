@@ -45,6 +45,10 @@ class HostSession {
   // The client's echo of a PROBE_ACK (UdpActivate). True when it matches the
   // newest probe; video then goes to that probe's address.
   bool Activate(uint64_t probeNonce, uint32_t pathToken);
+  // Video went back to SSH: nothing more is sent to the peer until the next
+  // Activate (after a fresh probe), queued shards are dropped and the
+  // feedback watchdog starts over. The keys stay.
+  void Deactivate();
   // Feedback that came another way (over SSH, TcpMediaFeedback); a
   // MEDIA_FEEDBACK datagram goes through Receive.
   void OnFeedback(const MediaFeedback& fb, int64_t nowUs);
@@ -74,6 +78,8 @@ class HostSession {
   uint64_t retransmitted() const { return retransmitted_; }
   uint64_t dropped() const { return dropped_; }
   int lastRttMs() const { return lastRttMs_; }
+  // From the newest MEDIA_FEEDBACK (or TcpMediaFeedback passed to OnFeedback).
+  uint32_t lastDecodedFrameSeq() const { return lastDecoded_; }
 
  private:
   SessionKeys keys_;
@@ -95,6 +101,7 @@ class HostSession {
   int lastRttMs_ = 0;
   uint64_t retransmitted_ = 0, dropped_ = 0;
   uint64_t lastPeerMonoUs_ = 0;
+  uint32_t lastDecoded_ = 0;
 };
 
 class ClientSession {
@@ -113,6 +120,9 @@ class ClientSession {
   void SetRttMs(int ms);
   // Frames ready for the decoder, in an order it can use.
   std::vector<CompletedFrame> TakeDecodable(int64_t nowUs);
+  // A frame decoded from the SSH stream (VideoFrame with HAS_FRAME_SEQ): the
+  // UDP frames after it are decodable without a keyframe of their own.
+  void NoteDecoded(uint32_t frameSeq) { gate_.NoteDecoded(frameSeq); }
   // Whether NACKs are waiting to go out right away.
   bool HasUrgentFeedback(int64_t nowUs);
   // A MEDIA_FEEDBACK datagram with the pending NACKs (and a keyframe request
@@ -123,6 +133,8 @@ class ClientSession {
   const Reassembler& reassembler() const { return reasm_; }
   uint64_t lostFrames() const { return lostFrames_; }
   uint64_t forged() const { return forged_; }
+  // NACK entries carried by the feedback made so far (repeats included).
+  uint64_t nacksSent() const { return nacksSent_; }
 
  private:
   void Collect(int64_t nowUs);
@@ -142,7 +154,7 @@ class ClientSession {
   int64_t lastShardArrivalUs_ = 0;
   std::vector<std::pair<int64_t, size_t>> rxLog_;  // (time, bytes) for the receive rate
   size_t rxLogHead_ = 0;
-  uint64_t lostFrames_ = 0, forged_ = 0;
+  uint64_t lostFrames_ = 0, forged_ = 0, nacksSent_ = 0;
   uint32_t lastComplete_ = 0;
 };
 

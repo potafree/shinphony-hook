@@ -159,4 +159,52 @@ TEST(ProtocolValidUtf8) {
   CHECK(!p::ValidUtf8(tooHigh, sizeof tooHigh));
 }
 
+TEST(ProtocolUdpControlFromTheClient) {
+  // 0x28 UdpActivate: u64 session_id, u16 generation, u64 probe_nonce, u32 path_token.
+  const Bytes activate = Frame(0x28, {1, 2, 3, 4, 5, 6, 7, 8, 0, 2, 9, 9, 9, 9, 9, 9, 9, 9, 0xA0, 0xB0, 0xC0, 0xD0});
+  // 0x29 UdpDeactivate: u64 session_id, u32 last_decoded_frame_seq, u8 reason.
+  const Bytes deactivate = Frame(0x29, {1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 0xA2, 3});
+  // 0x2A TcpMediaFeedback: u32 last_decoded, u64 acked_video_bytes, u32 received_kbps, i32 owd_gradient_us.
+  const Bytes feedback = Frame(0x2A, {0, 0, 0, 9, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x1F, 0x40, 0xFF, 0xFF, 0xFF, 0xF6});
+  CHECK(activate.size() == 5 + 22 && deactivate.size() == 5 + 13 && feedback.size() == 5 + 20);
+  const p::UdpActivate a{0x0102030405060708ull, 2, 0x0909090909090909ull, 0xA0B0C0D0u};
+  const p::UdpDeactivate d{0x0102030405060708ull, 418, static_cast<uint8_t>(p::UdpReason::kPathChange)};
+  const p::TcpMediaFeedback f{9, 65536, 8000, -10};
+  CHECK(p::EncodeClient(a) == activate);
+  CHECK(p::EncodeClient(d) == deactivate);
+  CHECK(p::EncodeClient(f) == feedback);
+  Bytes all = activate;
+  all.insert(all.end(), deactivate.begin(), deactivate.end());
+  all.insert(all.end(), feedback.begin(), feedback.end());
+  p::ReadStatus st;
+  auto out = FeedAll(all, &st, 3);
+  CHECK(st == p::ReadStatus::kOk);
+  CHECK((out == std::vector<p::ClientMessage>{a, d, f}));
+  // Wrong lengths are malformed, as for every known type.
+  FeedAll(Frame(0x28, Bytes(21, 0)), &st);
+  CHECK(st == p::ReadStatus::kMalformed);
+  FeedAll(Frame(0x2A, Bytes(21, 0)), &st);
+  CHECK(st == p::ReadStatus::kMalformed);
+}
+
+TEST(ProtocolUdpHostMessagesExactBytes) {
+  p::UdpOfferInfo o;
+  o.port = 47320;
+  o.sessionId = 0x1112131415161718ull;
+  for (int i = 0; i < 32; ++i) o.masterSecret[i] = static_cast<uint8_t>(0xC0 + i);
+  Bytes payload = {0, 1, 0xB8, 0xD8, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18};
+  for (int i = 0; i < 32; ++i) payload.push_back(static_cast<uint8_t>(0xC0 + i));
+  payload.insert(payload.end(), {0x04, 0xB0, 0x01});
+  CHECK(payload.size() == 47);
+  CHECK(p::UdpOffer(o) == Frame(0x90, payload));
+  CHECK(p::HostUdpDeactivate(0x1112131415161718ull, 7, p::UdpReason::kTimeout) ==
+        Frame(0x91, {0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0, 0, 0, 7, 1}));
+  // HAS_FRAME_SEQ: u32 frame_seq right after the flags.
+  const Bytes sample = {0, 0, 0, 1, 0x26};
+  CHECK(p::VideoFrame(0x10, true, 0x01020304u, sample.data(), sample.size()) ==
+        Frame(0x83, {0, 0, 0, 0, 0, 0, 0, 0x10, 3, 1, 2, 3, 4, 0, 0, 0, 1, 0x26}));
+  CHECK(p::VideoFrame(0x10, false, 5, sample.data(), sample.size()) ==
+        Frame(0x83, {0, 0, 0, 0, 0, 0, 0, 0x10, 2, 0, 0, 0, 5, 0, 0, 0, 1, 0x26}));
+}
+
 }  // namespace
