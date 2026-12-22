@@ -55,6 +55,8 @@ type screenHostStatus struct {
 	Desktop     string            `json:"desktop"`
 	// Session: a phone is connected right now (the app is not replaced then).
 	Session bool `json:"session"`
+	// UDP: 1 when the host speaks UDP media v1 and takes a ticket's bindIp.
+	UDP int `json:"udp,omitempty"`
 }
 
 // screenStatus is what `screen status --json` prints.
@@ -91,6 +93,7 @@ type screenEnv struct {
 	processStart func(pid int) (time.Time, bool)
 	ackWait      time.Duration
 	poll         time.Duration
+	getenv       func(string) string // SSH_CONNECTION and the loopback test switch
 }
 
 func defaultScreenEnv(stateDir string) screenEnv {
@@ -111,6 +114,7 @@ func defaultScreenEnv(stateDir string) screenEnv {
 		processStart: screenProcessStart,
 		ackWait:      5 * time.Second,
 		poll:         50 * time.Millisecond,
+		getenv:       os.Getenv,
 	}
 }
 
@@ -254,7 +258,7 @@ func screenArm(env screenEnv, stdin io.Reader) screenArmResult {
 
 	ticket := filepath.Join(env.ticketDir(), in.Nonce+".json")
 	ack := filepath.Join(env.ticketDir(), in.Nonce+".ack")
-	if reason := env.writeTicket(in, ticket); reason != "" {
+	if reason := env.writeTicket(env.ticketFor(in, host, known), ticket); reason != "" {
 		return screenRefused(reason)
 	}
 	if env.launch() != nil {
@@ -278,7 +282,7 @@ func screenArm(env screenEnv, stdin io.Reader) screenArmResult {
 
 // writeTicket writes the ticket atomically into the private tickets directory
 // and returns a refusal reason, or "" when the ticket is in place.
-func (env screenEnv) writeTicket(in screenArmInput, ticket string) string {
+func (env screenEnv) writeTicket(in screenTicket, ticket string) string {
 	for _, d := range []string{env.stateDir, env.hostDir(), env.ticketDir()} {
 		if prepareDir(d) != nil {
 			return "state-dir" // not private, or not ours: say so, not host-off

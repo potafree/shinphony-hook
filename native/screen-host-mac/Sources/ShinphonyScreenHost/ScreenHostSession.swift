@@ -1,5 +1,7 @@
 import CoreVideo
 import Foundation
+import Security
+import ShsUdpCore
 
 /// Where the host's pictures come from (ScreenCaptureKit on the Mac, fakes in tests).
 public protocol ScreenFrameSource: AnyObject {
@@ -251,6 +253,39 @@ public final class ScreenHostSession {
   /// Called once when the session ends (bye sent or input closed).
   public var onClose: (() -> Void)?
 
+  // UDP media v1 (docs/screen-protocol.md › UDP media): the core's host
+  // session (screen-host-core, shs_udp.h) on a socket bound to the ticket's
+  // address. Everything below is on the session queue.
+
+  /// Opens the media socket; the closure it is given takes received
+  /// datagrams (from any thread). nil, or a nil socket: no UdpOffer, video
+  /// stays on SSH. Set before the Hello is accepted (the server sets it in
+  /// authorize, from the ticket's bindIp).
+  public var openUdp: ((@escaping (Data, ScreenUdpEndpoint) -> Void) -> ScreenUdpLink?)?
+  private var udpHost: OpaquePointer?
+  private var udpLink: ScreenUdpLink?
+  private var udpGeneration = 0
+  private var udpSessionId: UInt64 = 0
+  private var udpActive = false
+  private var udpTimer: DispatchSourceTimer?
+  private var lastUdpSendMicros: UInt64 = 0
+  private var appliedUdpBps = 0
+  private var clientMaxBps = 0
+  /// The client sent UDP control: TCP frames carry frame_seq from then on
+  /// (a 1.3.1 client would misread them).
+  private var clientKnowsUdp = false
+  /// One sequence for SSH and UDP frames, from 1; the newest SSH frame sent
+  /// with HAS_FRAME_SEQ.
+  private var frameSeq: UInt32 = 0, lastTaggedTcpSeq: UInt32 = 0
+  /// VideoFormat and Region messages sent (inline metadata epochs), and the
+  /// ones the client has for sure.
+  private var formatEpoch: UInt16 = 0, regionEpoch: UInt16 = 0
+  private var inlineFormatEpoch: UInt16 = 0, inlineRegionEpoch: UInt16 = 0
+  private var sentParameterSets: [Data] = []
+  private var tcpLastDecoded: UInt32 = 0
+  static let udpHeartbeatMicros: UInt64 = 200_000
+  static let udpTickMicros: UInt64 = 10_000
+
   /// [authorize] returns nil to accept the token, else why it is refused.
   /// [send] hands bytes to the transport and calls its completion once the
   /// transport has taken them off its queue; frames are paced on that.
@@ -365,6 +400,15 @@ public final class ScreenHostSession {
       rate.setRoundTrip(millis: Int(rtt))
     case let .regionRequest(x, y, w, h):
       setRegion(x: Int(x), y: Int(y), width: Int(w), height: Int(h))
+    case let .udpActivate(sessionId, _, nonce, token):
+      clientKnowsUdp = true
+      activateUdp(sessionId: sessionId, nonce: nonce, token: token)
+    case let .udpDeactivate(sessionId, last, _):
+      clientKnowsUdp = true
+      if udpHost != nil, sessionId == udpSessionId { fallBackToTcp(lastDecoded: last, reason: nil) }
+    case let .tcpMediaFeedback(last, _, _, _):
+      clientKnowsUdp = true
+      if Int32(bitPattern: last &- tcpLastDecoded) > 0 { tcpLastDecoded = last }
     case .pause: pause()
     case .resume: resume()
     case let .ping(t): send(ScreenHostMessage.pong(t).encoded())
@@ -422,7 +466,8 @@ public final class ScreenHostSession {
     region = nil
     if let encoder, size == videoSize, encoderSize == size {
       encoder.requestKeyframe()
-      if hadRegion { send(ScreenHostMessage.region(x: 0, y: 0, width: 0, height: 0).encoded()) }
+      if hadRegion { sendRegion(0, 0, 0, 0) }
+      offerUdp()
       return
     }
     let resized = size != videoSize
@@ -432,8 +477,9 @@ public final class ScreenHostSession {
       send(ScreenHostMessage.welcome(version: ScreenHostMessage.version, width: UInt16(size.width),
                                      height: UInt16(size.height), codec: encoder!.codec).encoded())
     } else if hadRegion {
-      send(ScreenHostMessage.region(x: 0, y: 0, width: 0, height: 0).encoded())
+      sendRegion(0, 0, 0, 0)
     }
+    offerUdp()
     sendStatsIfChanged()
     startCursorPolling()
     guard statsTimer == nil else { return }
@@ -480,7 +526,7 @@ public final class ScreenHostSession {
       do { try source.updateRegion(nil, width: videoSize.width, height: videoSize.height) } catch { return }
       guard makeEncoder(videoSize) else { return }
       regionRefine = true
-      send(ScreenHostMessage.region(x: 0, y: 0, width: 0, height: 0).encoded())
+      sendRegion(0, 0, 0, 0)
       return
     }
     let fw = Double(videoSize.width), fh = Double(videoSize.height)
@@ -498,12 +544,24 @@ public final class ScreenHostSession {
     pictures += 1
     guard makeEncoder(out) else { return }
     regionRefine = true
-    send(ScreenHostMessage.region(x: UInt16(rx), y: UInt16(ry), width: UInt16(rw), height: UInt16(rh)).encoded())
+    sendRegion(UInt16(rx), UInt16(ry), UInt16(rw), UInt16(rh))
+  }
+
+  /// Region over SSH, always (and inline in the next UDP keyframe).
+  private func sendRegion(_ x: UInt16, _ y: UInt16, _ w: UInt16, _ h: UInt16) {
+    regionEpoch &+= 1
+    send(ScreenHostMessage.region(x: x, y: y, width: w, height: h).encoded())
   }
 
   private func apply(maxBitsPerSecond: Int, maxFps: Int, maxWidth: Int, maxHeight: Int) {
     rate.configure(maxBitsPerSecond: maxBitsPerSecond, maxFps: maxFps)
-    encoder?.setBitrate(rate.bitsPerSecond)
+    clientMaxBps = maxBitsPerSecond
+    if udpActive {
+      appliedUdpBps = 0
+      applyUdpRate()
+    } else {
+      encoder?.setBitrate(rate.bitsPerSecond)
+    }
     guard (maxWidth, maxHeight) != request else { return }
     request = (maxWidth, maxHeight)
     guard capturing else { return }
@@ -515,6 +573,8 @@ public final class ScreenHostSession {
     guard !paused else { return }
     let wasCapturing = capturing
     paused = true
+    // The socket closes and the keys are wiped now; Resume offers fresh ones.
+    closeUdp()
     if wasCapturing { stopCapture() }
   }
 
@@ -538,7 +598,8 @@ public final class ScreenHostSession {
     previous = buffer
     let before = rate.bitsPerSecond
     let admitted = rate.admit(atMicros: captureMicros, inFlightBytes: inFlight)
-    if rate.bitsPerSecond != before { encoder.setBitrate(rate.bitsPerSecond) }
+    // Over UDP the core's rate controller drives the encoder (applyUdpRate).
+    if rate.bitsPerSecond != before && !udpActive { encoder.setBitrate(rate.bitsPerSecond) }
     if admitted {
       lastEncodedMicros = max(captureMicros, lastEncodedMicros + 1)
       encoder.encode(buffer, captureMicros: lastEncodedMicros)
@@ -558,6 +619,12 @@ public final class ScreenHostSession {
   private func refine(_ picture: Int) {
     guard !closed, picture == pictures, let buffer = latest, let encoder else { return }
     guard preset != 2 || regionRefine else { latest = nil; return }
+    if udpActive, let udpHost {
+      // No refine boost while the UDP path loses 1 % or more.
+      var st = shs_udp_stats()
+      shs_udp_host_stats_get(udpHost, &st)
+      if st.refine_boost_allowed == 0 { latest = nil; return }
+    }
     guard !changedRows.isEmpty,
           Double(changedCount) / Double(changedRows.count) >= Self.refineMinRowShare
     else { latest = nil; return }
@@ -692,10 +759,26 @@ public final class ScreenHostSession {
   private func deliver(_ out: ScreenVideoEncoder.Output) {
     guard !closed, let encoder else { return }
     if let sets = out.parameterSets {
+      // VideoFormat always goes over SSH (and inline in the UDP keyframe).
+      formatEpoch &+= 1
+      sentParameterSets = sets
       send(ScreenHostMessage.videoFormat(codec: encoder.codec, parameterSets: sets).encoded())
     }
-    let frame = ScreenHostMessage.videoFrame(captureMicros: out.captureMicros, keyframe: out.keyframe, data: out.data)
+    frameSeq &+= 1
+    let seq = frameSeq
+    if udpActive, submitUdp(out, seq: seq, codec: encoder.codec) {
+      framesSent &+= 1
+      videoBytes &+= UInt64(out.data.count)
+      let now = Self.nowMicros()
+      if now > out.captureMicros { encodeSum += Int(now - out.captureMicros); encodeCount += 1 }
+      return
+    }
+    let frame = (clientKnowsUdp
+      ? ScreenHostMessage.videoFrameSeq(captureMicros: out.captureMicros, keyframe: out.keyframe, frameSeq: seq,
+                                        data: out.data)
+      : ScreenHostMessage.videoFrame(captureMicros: out.captureMicros, keyframe: out.keyframe, data: out.data))
       .encoded()
+    if clientKnowsUdp { lastTaggedTcpSeq = seq }
     framesSent &+= 1
     videoBytes &+= UInt64(frame.count)
     let now = Self.nowMicros()
@@ -712,6 +795,212 @@ public final class ScreenHostSession {
     }
   }
 
+  // MARK: UDP media
+
+  /// After Welcome (and after Resume): a socket and fresh keys, offered to
+  /// the client; nothing when there is no socket.
+  private func offerUdp() {
+    guard !closed, udpHost == nil, let openUdp else { return }
+    udpGeneration += 1
+    let generation = udpGeneration
+    guard let link = openUdp({ [weak self] data, from in
+      self?.queue.async { self?.onDatagram(data, from: from, generation: generation) }
+    }) else { return }
+    var secret = [UInt8](repeating: 0, count: 32), id = [UInt8](repeating: 0, count: 8)
+    guard SecRandomCopyBytes(kSecRandomDefault, secret.count, &secret) == errSecSuccess,
+          SecRandomCopyBytes(kSecRandomDefault, id.count, &id) == errSecSuccess else { link.close(); return }
+    let sessionId = max(1, id.reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
+    guard let host = shs_udp_host_create(&secret, sessionId, nil) else { link.close(); return }
+    udpHost = host
+    udpLink = link
+    udpSessionId = sessionId
+    send(ScreenHostMessage.udpOffer(udpVersion: 1, port: link.port, sessionId: sessionId, masterSecret: Data(secret),
+                                    maxUdpPayload: UInt16(SHS_UDP_MAX_DATAGRAM),
+                                    flags: ScreenHostMessage.udpOfferFrameSeq).encoded())
+    for i in secret.indices { secret[i] = 0 }
+    let timer = DispatchSource.makeTimerSource(queue: queue)
+    timer.setEventHandler { [weak self] in self?.serviceUdp() }
+    timer.schedule(deadline: .now() + .microseconds(Int(Self.udpTickMicros)))
+    timer.resume()
+    udpTimer = timer
+  }
+
+  /// Pause and the end: the socket closes and the keys are zeroed.
+  private func closeUdp() {
+    if udpActive { encoder?.setBitrate(rate.bitsPerSecond) }
+    udpActive = false
+    udpTimer?.cancel()
+    udpTimer = nil
+    udpLink?.close()
+    udpLink = nil
+    if let udpHost { shs_udp_host_destroy(udpHost) }
+    udpHost = nil
+    udpGeneration += 1
+    appliedUdpBps = 0
+  }
+
+  /// A datagram: only a valid probe is answered (one PROBE_ACK of the same
+  /// size to where it came from); video waits for UdpActivate.
+  private func onDatagram(_ data: Data, from: ScreenUdpEndpoint, generation: Int) {
+    guard !closed, generation == udpGeneration, let udpHost, let udpLink else { return }
+    var reply = [UInt8](repeating: 0, count: Int(SHS_UDP_MAX_DATAGRAM))
+    var replySize = 0
+    let result = data.withUnsafeBytes { d in
+      from.ip.withUnsafeBufferPointer { ip in
+        shs_udp_host_receive(udpHost, d.bindMemory(to: UInt8.self).baseAddress, d.count, ip.baseAddress, ip.count,
+                             from.port, Int64(Self.nowMicros()), &reply, reply.count, &replySize)
+      }
+    }
+    if result == SHS_UDP_PROBE, replySize > 0 { udpLink.send(Data(reply[0..<replySize]), to: from) }
+    if result == SHS_UDP_FEEDBACK { serviceUdp() }
+  }
+
+  private func activateUdp(sessionId: UInt64, nonce: UInt64, token: UInt32) {
+    guard let udpHost, sessionId == udpSessionId, shs_udp_host_activate(udpHost, nonce, token) == 1 else { return }
+    if !udpActive {
+      // The client has everything sent over SSH so far.
+      inlineFormatEpoch = formatEpoch
+      inlineRegionEpoch = regionEpoch
+      // It cannot place a UDP frame after an untagged SSH frame: a keyframe.
+      if frameSeq != 0 && lastTaggedTcpSeq != frameSeq { encoder?.requestKeyframe() }
+    }
+    udpActive = true
+    lastUdpSendMicros = Self.nowMicros()
+    appliedUdpBps = 0
+    applyUdpRate()
+    serviceUdp()
+  }
+
+  /// Back to SSH; [reason] non-nil: the host decided and tells the client.
+  private func fallBackToTcp(lastDecoded: UInt32, reason: UInt8?) {
+    guard udpActive, let udpHost else { return }
+    udpActive = false
+    shs_udp_host_deactivate(udpHost)
+    appliedUdpBps = 0
+    if let reason {
+      send(ScreenHostMessage.hostUdpDeactivate(sessionId: udpSessionId, lastDecodedFrameSeq: lastDecoded,
+                                               reason: reason).encoded())
+    }
+    encoder?.setBitrate(rate.bitsPerSecond)
+    // Frames the client never decoded: the next one over SSH is a keyframe.
+    if Int32(bitPattern: frameSeq &- lastDecoded) > 0 && desktop == .active { encoder?.requestKeyframe() }
+  }
+
+  /// The encoder follows the core's target (5 % hysteresis), capped by the
+  /// client's maximum.
+  private func applyUdpRate() {
+    guard udpActive, let udpHost, let encoder else { return }
+    var st = shs_udp_stats()
+    shs_udp_host_stats_get(udpHost, &st)
+    var target = Int(st.encoder_target_bps)
+    if clientMaxBps > 0 { target = min(target, clientMaxBps) }
+    guard target > 0 else { return }
+    if appliedUdpBps > 0 && abs(target - appliedUdpBps) * 20 < appliedUdpBps { return }
+    appliedUdpBps = target
+    encoder.setBitrate(target)
+  }
+
+  /// Queues a frame for the paced UDP path; false when the core refused it
+  /// (it goes over SSH then).
+  private func submitUdp(_ out: ScreenVideoEncoder.Output, seq: UInt32, codec: ScreenHostCodec) -> Bool {
+    guard let udpHost else { return false }
+    let now = Self.nowMicros()
+    let withMeta = out.keyframe && (formatEpoch != inlineFormatEpoch || regionEpoch != inlineRegionEpoch)
+    let sets = sentParameterSets
+    let r = region ?? (0, 0, 0, 0)
+    let ok: Bool = out.data.withUnsafeBytes { sample in
+      var frame = shs_udp_frame()
+      frame.frame_seq = seq
+      frame.flags = UInt8(out.keyframe ? SHS_UDP_FLAG_KEYFRAME : 0)
+      frame.format_epoch = formatEpoch
+      frame.region_epoch = regionEpoch
+      frame.capture_delta_100us = UInt16(clamping: now > out.captureMicros ? (now - out.captureMicros) / 100 : 0)
+      frame.sample = sample.bindMemory(to: UInt8.self).baseAddress
+      frame.sample_size = sample.count
+      guard withMeta else { return shs_udp_host_submit_frame(udpHost, &frame, Int64(now)) == 1 }
+      // Copies the core reads during the call only.
+      let copies = sets.map { [UInt8]($0) }
+      let pointers = copies.map { c -> UnsafeMutablePointer<UInt8> in
+        let p = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, c.count))
+        p.initialize(from: c, count: c.count)
+        return p
+      }
+      defer { pointers.forEach { $0.deallocate() } }
+      var constPointers: [UnsafePointer<UInt8>?] = pointers.map { UnsafePointer($0) }
+      var sizes = copies.map { UInt16(clamping: $0.count) }
+      return constPointers.withUnsafeMutableBufferPointer { ps in
+        sizes.withUnsafeMutableBufferPointer { ss in
+          var meta = shs_udp_inline_meta(region_x: UInt16(clamping: r.0), region_y: UInt16(clamping: r.1),
+                                         region_w: UInt16(clamping: r.2), region_h: UInt16(clamping: r.3),
+                                         codec: codec.rawValue, parameter_set_count: UInt8(clamping: copies.count),
+                                         parameter_sets: UnsafePointer(ps.baseAddress),
+                                         parameter_set_sizes: UnsafePointer(ss.baseAddress))
+          return withUnsafePointer(to: &meta) { m in
+            frame.meta = m
+            return shs_udp_host_submit_frame(udpHost, &frame, Int64(now)) == 1
+          }
+        }
+      }
+    }
+    guard ok else { return false }
+    if withMeta {
+      inlineFormatEpoch = formatEpoch
+      inlineRegionEpoch = regionEpoch
+    }
+    serviceUdp()
+    return true
+  }
+
+  /// The watchdog, keyframe requests, the rate, then paced datagrams and
+  /// heartbeats; re-arms itself for the next datagram, heartbeat or tick.
+  private func serviceUdp() {
+    guard !closed, let udpHost, let udpLink, let udpTimer else { return }
+    var now = Self.nowMicros()
+    if udpActive {
+      shs_udp_host_tick(udpHost, Int64(now))
+      var st = shs_udp_stats()
+      shs_udp_host_stats_get(udpHost, &st)
+      if st.fallback_requested != 0 {
+        // No feedback for 600 ms: the path is gone. Tell the client.
+        var decoded = st.last_decoded_frame_seq
+        if Int32(bitPattern: tcpLastDecoded &- decoded) > 0 { decoded = tcpLastDecoded }
+        fallBackToTcp(lastDecoded: decoded, reason: 1)
+      } else {
+        if shs_udp_host_take_keyframe_request(udpHost, Int64(now)) == 1, desktop == .active {
+          encoder?.requestKeyframe()
+        }
+        applyUdpRate()
+      }
+    }
+    var buf = [UInt8](repeating: 0, count: Int(SHS_UDP_MAX_DATAGRAM))
+    var ip = [UInt8](repeating: 0, count: 16)
+    var ipSize = 0
+    var port: UInt16 = 0
+    if udpActive, shs_udp_host_peer(udpHost, &ip, &ipSize, &port) == 1 {
+      let peer = ScreenUdpEndpoint(ip: Array(ip[0..<ipSize]), port: port)
+      for _ in 0..<64 {
+        let n = shs_udp_host_poll(udpHost, Int64(now), &buf, buf.count)
+        if n == 0 { break }
+        udpLink.send(Data(buf[0..<n]), to: peer)
+        lastUdpSendMicros = now
+      }
+      if now &- lastUdpSendMicros >= Self.udpHeartbeatMicros {
+        let n = shs_udp_host_heartbeat(udpHost, Int64(now), &buf, buf.count)
+        if n > 0 { udpLink.send(Data(buf[0..<n]), to: peer) }
+        lastUdpSendMicros = now
+      }
+    }
+    now = Self.nowMicros()
+    // Not active: nothing to pace or watch (a probe comes in on its own).
+    var due = now + (udpActive ? Self.udpTickMicros : 1_000_000)
+    if udpActive {
+      due = min(due, lastUdpSendMicros + Self.udpHeartbeatMicros)
+      let next = shs_udp_host_next_send_us(udpHost, Int64(now))
+      if next >= 0 { due = min(due, UInt64(max(Int64(now), next))) }
+    }
+    udpTimer.schedule(deadline: .now() + .microseconds(Int(due > now ? due - now : 0)), leeway: .microseconds(500))
+  }
+
   private func bye(_ reason: ScreenHostByeReason, _ detail: String) {
     guard !closed else { return }
     send(ScreenHostMessage.bye(reason: reason, detail: detail).encoded())
@@ -721,6 +1010,7 @@ public final class ScreenHostSession {
   private func finish() {
     guard !closed else { return }
     closed = true
+    closeUdp()
     if authenticated && capturing { source.stop() }
     encoder?.close()
     encoder = nil

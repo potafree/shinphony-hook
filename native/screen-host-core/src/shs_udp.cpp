@@ -67,6 +67,10 @@ int shs_udp_host_activate(shs_udp_host* host, uint64_t probe_nonce, uint32_t pat
   return host && host->session.Activate(probe_nonce, path_token) ? 1 : 0;
 }
 
+void shs_udp_host_deactivate(shs_udp_host* host) {
+  if (host) host->session.Deactivate();
+}
+
 int shs_udp_host_peer(const shs_udp_host* host, uint8_t ip[16], size_t* ip_size, uint16_t* port) {
   if (!host || !host->session.pathValidated()) return 0;
   const auto& p = host->session.peer();
@@ -156,6 +160,7 @@ void shs_udp_host_stats_get(const shs_udp_host* host, shs_udp_stats* stats) {
   stats->path_validated = host->session.pathValidated() ? 1 : 0;
   stats->queued_packets = static_cast<uint32_t>(host->session.pacer().queued());
   stats->retransmitted = host->session.retransmitted();
+  stats->last_decoded_frame_seq = host->session.lastDecodedFrameSeq();
 }
 
 }  // extern "C"

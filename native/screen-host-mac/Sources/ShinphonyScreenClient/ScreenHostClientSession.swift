@@ -238,7 +238,7 @@ public final class ScreenHostClientSession {
       } catch {
         write(.keyframeRequest)
       }
-    case let .videoFrame(_, keyframe, data):
+    case let .videoFrame(_, keyframe, data), let .videoFrameSeq(_, keyframe, _, data):
       if waitingForKeyframe && !keyframe { return }
       let decodeStart = Self.nowMicros()
       let decoded = decoder.decode(data)

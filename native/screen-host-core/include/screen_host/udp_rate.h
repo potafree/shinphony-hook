@@ -52,6 +52,9 @@ class UdpRateController {
   void OnFeedback(int64_t nowUs, const RateFeedback& f);
   // The watchdog; call at least every 50 ms.
   void Tick(int64_t nowUs);
+  // The path was given up (or is new again): the watchdog counts from the
+  // next Tick and no fallback is pending. The rate is kept.
+  void RestartWatchdog();
 
   int64_t totalWireBps() const { return wireBps_; }
   int64_t encoderTargetBps() const;

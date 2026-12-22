@@ -114,7 +114,8 @@ struct Rig {
             [this] {
               ++desktopPolls;
               return consoleNow;
-            }}) {}
+            },
+            nullptr, nullptr}) {}
 
   // The transport sends everything queued.
   void Drain(int64_t now) {
@@ -668,7 +669,8 @@ TEST(SessionStartFailureSaysPermissionMissing) {
   std::vector<Msg> out;
   bool closed = false;
   shs::Session s(shs::Session::Ports{[&](p::Bytes b) { out.push_back({b[0], Bytes(b.begin() + 5, b.end())}); },
-                                     [&] { closed = true; }, &video, &input, nullptr, nullptr});
+                                     [&] { closed = true; }, &video, &input, nullptr, nullptr, nullptr,
+                                     nullptr});
   s.Begin(Hello(), shs::DesktopState::kActive, 0);
   CHECK(closed && out.size() == 1 && out[0].type == 0x8F && out[0].payload[0] == 5);
 }

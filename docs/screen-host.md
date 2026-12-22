@@ -74,6 +74,18 @@ All print one JSON object.
 - `tickets/` is `0700` (Windows: owner-only ACL, owner = the signed-in user).
 - Ticket `tickets/<nonce>.json` is written as `.<nonce>.tmp` (`0600`, owner-only)
   and renamed. Body: `{"v":1,"token":"…","nonce":"…"}`; the nonce equals the file name.
+- UDP media ([screen-protocol.md](screen-protocol.md#udp-media-v1)): when the
+  host's `status.json` has `"udp":1`, the ticket also carries `"bindIp"`, the
+  server address of `SSH_CONNECTION` (the address sshd took this session on, in
+  canonical form). It is left out when `SSH_CONNECTION` is missing or its address
+  is not an IPv4/IPv6 literal, is unspecified, multicast, has a zone, or is
+  loopback: a session that reached sshd over loopback came through a tunnel (frp,
+  cloudflared, autossh -R) that UDP cannot follow. `SHS_ALLOW_LOOPBACK_UDP=1`
+  keeps loopback, for local tests only. `screen-host/config.json` may set
+  `{"udpPorts":[min,max]}` (1024-65535, at most 100 ports) for a firewall rule;
+  the ticket then has `"udpPortMin"` and `"udpPortMax"`, else the host takes an
+  ephemeral port. An older host refuses unknown ticket keys, so without `"udp":1`
+  the ticket stays the three keys above.
 - The host ignores dotfiles and names that are not `<16 hex>.json`, refuses
   symlinks, other owners and group/world bits (Windows: an ACL granting anyone
   but the owner, SYSTEM and Administrators), deletes the ticket, then arms the
@@ -92,6 +104,9 @@ Rewritten atomically on every change:
  "port":47310,"permissions":{"screen":true,"input":true},"desktop":"active",
  "session":false}
 ```
+
+`"udp":1` (all three hosts) says the host takes a ticket's `bindIp` and offers
+UDP media; a host without it gets tickets without UDP keys.
 
 `startedAt` is the host process start in unix milliseconds. `session` is true
 while an authenticated client session is open (rewritten when one starts and when

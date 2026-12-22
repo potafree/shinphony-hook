@@ -92,6 +92,17 @@ messages), `--clipboard-at S TEXT` (sets the host's clipboard),
 `--region-at S X,Y,W,H` (repeatable; W 0 is the whole picture again) and
 `--dump FILE` (the video as an Annex B stream).
 
+`--udp` takes a UdpOffer: it probes, activates, decodes the UDP frames
+alongside the SSH ones and sends MEDIA_FEEDBACK and TcpMediaFeedback.
+`--udp-loss PCT` drops that share of incoming datagrams (`--udp-seed N`),
+`--udp-drop-at S` drops all of them from S seconds on (a blackhole: the
+probe and host fall back to SSH within 650 ms). The JSON then has
+`udp:{offered, active, activeAtEnd, upgradeMs, framesUdp, framesTcp,
+fecRecovered, nacksSent, fallbacks, fallbackMs, videoBeforeActivate, ...}`.
+`screen_udp_loopback_host --token-file FILE --udp-bind 127.0.0.1` is a host
+made of the real `shs::Session` and socket with synthetic video, to try it on
+any machine; `screen_host_run --udp-bind IP` does the same with a real host.
+
 It prints one JSON line and exits 0 when the session ran, 1 when it failed
 (`step`: `connect`, `bye`, `closed`, `protocol`, `accepted`) and 2 on a
 usage error. The fields:

@@ -97,7 +97,29 @@ public enum ScreenHostMessage: Equatable, Sendable {
   case inputBlocked(Bool)
   case bye(reason: ScreenHostByeReason, detail: String)
 
+  // UDP media v1 (docs/screen-protocol.md › UDP media).
+  /// 0x90: the host's media socket and the keys for this session (after
+  /// Welcome and after Resume; only with a bound socket).
+  case udpOffer(udpVersion: UInt16, port: UInt16, sessionId: UInt64, masterSecret: Data, maxUdpPayload: UInt16,
+                flags: UInt8)
+  /// 0x91: the host went back to SSH (no feedback for 600 ms).
+  case hostUdpDeactivate(sessionId: UInt64, lastDecodedFrameSeq: UInt32, reason: UInt8)
+  /// 0x83 with HAS_FRAME_SEQ: the frame's place in the one sequence shared
+  /// by SSH and UDP. Only for a client that sent UDP control.
+  case videoFrameSeq(captureMicros: UInt64, keyframe: Bool, frameSeq: UInt32, data: Data)
+  /// 0x28: the client's echo of a PROBE_ACK; video may go to that address.
+  case udpActivate(sessionId: UInt64, generation: UInt16, probeNonce: UInt64, pathToken: UInt32)
+  /// 0x29: the client went back to SSH.
+  case udpDeactivate(sessionId: UInt64, lastDecodedFrameSeq: UInt32, reason: UInt8)
+  /// 0x2A: what the client decoded and received over SSH.
+  case tcpMediaFeedback(lastDecodedFrameSeq: UInt32, ackedVideoBytes: UInt64, receivedKbps: UInt32,
+                        owdGradientUs: Int32)
+
   public static let version: UInt16 = 1
+  /// UdpOffer flags: frames carry frame_seq.
+  public static let udpOfferFrameSeq: UInt8 = 0x01
+  /// VideoFrame flags.
+  public static let frameKeyframe: UInt8 = 0x01, frameHasSeq: UInt8 = 0x02
   public static let maxPayload = 16 << 20
   /// Largest message a client may send before its Hello is accepted.
   public static let maxPreAuthPayload = 4 << 10
@@ -134,6 +156,12 @@ public enum ScreenHostMessage: Equatable, Sendable {
     case .desktopState: 0x8E
     case .inputBlocked: 0x8C
     case .bye: 0x8F
+    case .udpOffer: 0x90
+    case .hostUdpDeactivate: 0x91
+    case .videoFrameSeq: 0x83
+    case .udpActivate: 0x28
+    case .udpDeactivate: 0x29
+    case .tcpMediaFeedback: 0x2A
     }
   }
 
@@ -189,6 +217,16 @@ public enum ScreenHostMessage: Equatable, Sendable {
       p.be(st.frames); p.be(st.refines); p.be(st.bytes)
     case let .bye(reason, detail):
       p.append(reason.rawValue); p.append(Data(detail.utf8))
+    case let .udpOffer(version, port, sessionId, secret, maxPayload, flags):
+      p.be(version); p.be(port); p.be(sessionId); p.append(secret); p.be(maxPayload); p.append(flags)
+    case let .hostUdpDeactivate(sessionId, last, reason), let .udpDeactivate(sessionId, last, reason):
+      p.be(sessionId); p.be(last); p.append(reason)
+    case let .videoFrameSeq(captureMicros, keyframe, seq, data):
+      p.be(captureMicros); p.append((keyframe ? Self.frameKeyframe : 0) | Self.frameHasSeq); p.be(seq); p.append(data)
+    case let .udpActivate(sessionId, generation, nonce, token):
+      p.be(sessionId); p.be(generation); p.be(nonce); p.be(token)
+    case let .tcpMediaFeedback(last, acked, kbps, gradient):
+      p.be(last); p.be(acked); p.be(kbps); p.be(UInt32(bitPattern: gradient))
     }
     var out = Data([type])
     out.be(UInt32(p.count))
@@ -231,8 +269,14 @@ public enum ScreenHostMessage: Equatable, Sendable {
       m = .videoFormat(codec: codec, parameterSets: sets)
     case 0x83:
       let micros = try r.u64()
-      let keyframe = try r.u8() & 1 == 1
-      m = .videoFrame(captureMicros: micros, keyframe: keyframe, data: try r.bytes(r.remaining))
+      let flags = try r.u8()
+      let keyframe = flags & frameKeyframe != 0
+      if flags & frameHasSeq != 0 {
+        let seq = try r.u32()
+        m = .videoFrameSeq(captureMicros: micros, keyframe: keyframe, frameSeq: seq, data: try r.bytes(r.remaining))
+      } else {
+        m = .videoFrame(captureMicros: micros, keyframe: keyframe, data: try r.bytes(r.remaining))
+      }
     case 0x84: m = .hostClipboard(try r.string(r.remaining))
     case 0x87: m = .cursor(x: try r.u16(), y: try r.u16(), visible: try r.u8() != 0)
     case 0x88:
@@ -262,6 +306,21 @@ public enum ScreenHostMessage: Equatable, Sendable {
     case 0x8F:
       guard let reason = ScreenHostByeReason(rawValue: try r.u8()) else { throw ScreenHostProtocolError.malformed }
       m = .bye(reason: reason, detail: try r.string(r.remaining))
+    case 0x90:
+      let version = try r.u16(), port = try r.u16(), id = try r.u64(), secret = try r.bytes(32)
+      m = .udpOffer(udpVersion: version, port: port, sessionId: id, masterSecret: secret, maxUdpPayload: try r.u16(),
+                    flags: try r.u8())
+    case 0x91, 0x29:
+      let id = try r.u64(), last = try r.u32(), reason = try r.u8()
+      m = type == 0x91 ? .hostUdpDeactivate(sessionId: id, lastDecodedFrameSeq: last, reason: reason)
+        : .udpDeactivate(sessionId: id, lastDecodedFrameSeq: last, reason: reason)
+    case 0x28:
+      let id = try r.u64(), generation = try r.u16(), nonce = try r.u64()
+      m = .udpActivate(sessionId: id, generation: generation, probeNonce: nonce, pathToken: try r.u32())
+    case 0x2A:
+      let last = try r.u32(), acked = try r.u64(), kbps = try r.u32()
+      m = .tcpMediaFeedback(lastDecodedFrameSeq: last, ackedVideoBytes: acked, receivedKbps: kbps,
+                            owdGradientUs: Int32(bitPattern: try r.u32()))
     default:
       return nil
     }

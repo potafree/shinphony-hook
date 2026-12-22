@@ -139,7 +139,7 @@ TEST(UdpE2eFecAndNacksCarryFivePercentLoss) {
   CHECK(r.ok && r.udp.active);
   CHECK(r.udp.datagramsDropped > 0);
   CHECK(r.udp.fecRecovered > 0 || r.udp.nacksSent > 0);
-  CHECK(r.udp.framesUdp > 100);
+  CHECK(r.udp.framesUdp > 60);  // the probe asks for 30 fps: about 90 in 3 s
   CHECK(r.udp.seqGaps == 0 || r.keyframes > 1);  // a gap only past a recovery keyframe
   std::fprintf(stderr, "udp e2e 5%%: framesUdp=%d fecRecovered=%llu nacks=%llu dropped=%llu lost=%llu\n",
                r.udp.framesUdp, static_cast<unsigned long long>(r.udp.fecRecovered),

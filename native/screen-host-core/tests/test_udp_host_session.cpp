@@ -339,7 +339,8 @@ TEST(UdpActivateCutsOverWithoutAnExtraKeyframe) {
   CHECK(r.video.keyframes == keyframesBefore);  // no extra IDR for the switch
   CHECK(r.VideoDatagrams() >= 12);
   // Every datagram goes to the validated address and opens with the keys.
-  for (const Sent& s : r.link.sent) {
+  for (size_t i = 1; i < r.link.sent.size(); ++i) {  // [0] is the PROBE_ACK the client already took
+    const Sent& s = r.link.sent[i];
     CHECK(s.to == Client());
     CHECK(pr.client->Receive(s.data.data(), s.data.size(), now) != u::ClientSession::Event::kDropped);
   }
@@ -352,7 +353,10 @@ TEST(UdpClientDeactivateWithAGapAsksForOneRecoveryKeyframe) {
   Rig r;
   BeginAware(r);
   Probed pr = Probe(r, 20'000);
-  if (!pr.ok) return CHECK(pr.ok);
+  if (!pr.ok) {
+    CHECK(pr.ok);
+    return;
+  }
   r.session->OnMessage(p::UdpActivate{pr.offer.sessionId, 1, pr.nonce, pr.token}, 30'000);
   for (int i = 0; i < 3; ++i) r.session->OnFrame(Unit(40'000 + i * 16'000, false, 1000), 41'000 + i * 16'000);
   // frames 2..4 went over UDP; the client decoded up to 2 only.
@@ -374,7 +378,10 @@ TEST(UdpClientDeactivateWithoutAGapNeedsNoKeyframe) {
   Rig r;
   BeginAware(r);
   Probed pr = Probe(r, 20'000);
-  if (!pr.ok) return CHECK(pr.ok);
+  if (!pr.ok) {
+    CHECK(pr.ok);
+    return;
+  }
   r.session->OnMessage(p::UdpActivate{pr.offer.sessionId, 1, pr.nonce, pr.token}, 30'000);
   r.session->OnFrame(Unit(40'000, false, 1000), 41'000);  // frame 2 over UDP
   const int before = r.video.keyframes;
@@ -389,7 +396,10 @@ TEST(UdpHostFallsBackAfter600MsWithoutFeedback) {
   Rig r;
   BeginAware(r);
   Probed pr = Probe(r, 20'000);
-  if (!pr.ok) return CHECK(pr.ok);
+  if (!pr.ok) {
+    CHECK(pr.ok);
+    return;
+  }
   r.session->OnMessage(p::UdpActivate{pr.offer.sessionId, 1, pr.nonce, pr.token}, 30'000);
   int64_t now = 30'000;
   int64_t fellBackAt = -1;
@@ -421,7 +431,10 @@ TEST(UdpFeedbackKeepsThePathAndReactivationWorksAfterFallback) {
   Rig r;
   BeginAware(r);
   Probed pr = Probe(r, 20'000);
-  if (!pr.ok) return CHECK(pr.ok);
+  if (!pr.ok) {
+    CHECK(pr.ok);
+    return;
+  }
   r.session->OnMessage(p::UdpActivate{pr.offer.sessionId, 1, pr.nonce, pr.token}, 30'000);
   size_t seen = r.link.sent.size();
   int64_t now = 30'000;
@@ -467,7 +480,10 @@ TEST(UdpPauseClosesTheSocketAndResumeOffersFreshKeys) {
   BeginAware(r);
   const Offer first = ParseOffer(r.Last(0x90)->payload);
   Probed pr = Probe(r, 20'000);
-  if (!pr.ok) return CHECK(pr.ok);
+  if (!pr.ok) {
+    CHECK(pr.ok);
+    return;
+  }
   r.session->OnMessage(p::UdpActivate{first.sessionId, 1, pr.nonce, pr.token}, 30'000);
   r.session->OnMessage(p::Pause{}, 40'000);
   CHECK(r.link.destroyed == 1);
@@ -491,13 +507,18 @@ TEST(UdpKeyframeCarriesInlineMetaWhenRegionOrFormatMoved) {
   Rig r;
   BeginAware(r);
   Probed pr = Probe(r, 20'000);
-  if (!pr.ok) return CHECK(pr.ok);
+  if (!pr.ok) {
+    CHECK(pr.ok);
+    return;
+  }
   r.session->OnMessage(p::UdpActivate{pr.offer.sessionId, 1, pr.nonce, pr.token}, 30'000);
   // A region change: Region goes over SSH, the new encoder's keyframe over
   // UDP with Region and VideoFormat inline (epochs 1 and 1).
   r.session->OnMessage(p::RegionRequest{100, 100, 640, 360}, 40'000);
   CHECK(r.Count(0x8B) == 1);
-  r.session->OnFrame(Unit(50'000, true, 2000, {0x42, 9}), 52'000);
+  shs::EncodedUnit key = Unit(50'000, true, 2000, {0x42, 9});
+  key.epoch = 1;  // the new encoder's
+  r.session->OnFrame(key, 52'000);
   CHECK(r.Last(0x82) && r.Last(0x82) == &r.out.back());  // VideoFormat mirrored on SSH, no frame there
   size_t seen = 0;
   for (int64_t t = 52'000; t < 100'000; t += 500) r.session->PumpUdp(t);
@@ -520,7 +541,9 @@ TEST(UdpKeyframeCarriesInlineMetaWhenRegionOrFormatMoved) {
   }
   CHECK(sawMeta);
   // A P-frame after it carries no metadata.
-  r.session->OnFrame(Unit(110'000, false, 500), 112'000);
+  shs::EncodedUnit next = Unit(110'000, false, 500);
+  next.epoch = 1;
+  r.session->OnFrame(next, 112'000);
   for (int64_t t = 112'000; t < 140'000; t += 500) r.session->PumpUdp(t);
   for (; seen < r.link.sent.size(); ++seen)
     pr.client->Receive(r.link.sent[seen].data.data(), r.link.sent[seen].data.size(), 140'000);
@@ -534,7 +557,10 @@ TEST(UdpRateDrivesTheEncoderAndLossStopsRefines) {
     Rig r;
     BeginAware(r);
     Probed pr = Probe(r, 20'000);
-    if (!pr.ok) return CHECK(pr.ok);
+    if (!pr.ok) {
+      CHECK(pr.ok);
+      return;
+    }
     r.session->OnMessage(p::UdpActivate{pr.offer.sessionId, 1, pr.nonce, pr.token}, 30'000);
     r.session->Tick(31'000);
     // The encoder now follows the UDP controller (2 Mbps start, less FEC).

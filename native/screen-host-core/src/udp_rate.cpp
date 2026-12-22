@@ -118,6 +118,12 @@ void UdpRateController::OnFeedback(int64_t nowUs, const RateFeedback& f) {
   underuseSinceUs_ = -1;
 }
 
+void UdpRateController::RestartWatchdog() {
+  startUs_ = -1;
+  lastFeedbackUs_ = -1;
+  fallback_ = false;
+}
+
 void UdpRateController::Tick(int64_t nowUs) {
   if (startUs_ < 0) {
     startUs_ = nowUs;

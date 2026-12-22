@@ -72,7 +72,8 @@ final class ScreenHostMethodsTests: XCTestCase {
     let (m, _) = methods()
     let s = status(m.call("refresh", arguments: nil))
     XCTAssertEqual(Set(s.keys), ["v", "pid", "startedAt", "enabled", "listening", "port", "permissions", "desktop",
-                                  "session"])
+                                  "session", "udp"])
+    XCTAssertEqual(s["udp"] as? Int, 1, "takes a ticket's bindIp")
     XCTAssertEqual(s["v"] as? Int, 1)
     XCTAssertEqual(s["pid"] as? Int, Int(getpid()))
     XCTAssertEqual(s["permissions"] as? [String: Bool], ["screen": true, "input": false])

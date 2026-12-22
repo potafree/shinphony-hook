@@ -123,6 +123,7 @@ class Session {
     uint32_t lastFrameSeq = 0;  // the newest frame_seq handed out
     uint64_t offers = 0, activations = 0, fallbacks = 0, refusedActivations = 0;
     uint64_t framesUdp = 0, framesTcp = 0, recoveryKeyframes = 0;
+    uint64_t activationKeyframes = 0;  // the client could not place the first UDP frame
     uint64_t datagramsIn = 0, probeAcks = 0, videoDatagramsOut = 0, heartbeats = 0;
     int64_t encoderTargetBps = 0;  // last rate the encoder was told while on UDP
   };
@@ -143,6 +144,9 @@ class Session {
   // A HEARTBEAT goes over UDP when nothing else went out for this long, so
   // the client tells a still screen from a dead path (its 600 ms rule).
   static constexpr int64_t kUdpHeartbeatMicros = 200'000;
+  // TcpMediaFeedback older than this no longer holds pictures back (a client
+  // that stopped sending it must not stall the video).
+  static constexpr int64_t kTcpFeedbackFreshMicros = 1'000'000;
 
   explicit Session(Ports ports);
 
@@ -206,6 +210,7 @@ class Session {
   // Video back to SSH; a keyframe when the client may have missed frames.
   void FallBackToTcp(uint32_t lastDecoded, proto::UdpReason reason, bool tellClient, int64_t now);
   void TickUdp(int64_t now);
+  void ApplyUdpRate();
   bool SendFrameOverUdp(const EncodedUnit& unit, uint32_t seq, int64_t now);
 
   Ports ports_;
@@ -235,13 +240,15 @@ class Session {
   std::atomic<bool> udpActive_{false};
   bool clientKnowsUdp_ = false;  // sent 0x28/0x29/0x2A: VideoFrame gets HAS_FRAME_SEQ
   uint32_t frameSeq_ = 0;
+  uint32_t lastTaggedTcpSeq_ = 0;  // the newest SSH frame sent with HAS_FRAME_SEQ
   uint16_t inlineFormatEpoch_ = 0, inlineRegionEpoch_ = 0;
-  bool inlineSent_ = false;
   int64_t lastUdpSendMicros_ = 0;
   int64_t appliedUdpBps_ = 0;
+  int64_t clientMaxBps_ = 0;   // Settings max bit rate (0: none)
+  uint32_t tcpLastDecoded_ = 0;  // from TcpMediaFeedback
   // SSH-side in-flight from TcpMediaFeedback: sample bytes sent minus acked.
-  std::atomic<uint64_t> tcpVideoBytesSent_{0};
-  std::atomic<int64_t> appInFlight_{0};
+  std::atomic<uint64_t> tcpVideoBytesSent_{0}, tcpAckedBytes_{0};
+  std::atomic<int64_t> tcpFeedbackMicros_{-1};
   UdpCounters udp_;
 
   // Refine bookkeeping.

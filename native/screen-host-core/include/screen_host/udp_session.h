@@ -84,7 +84,6 @@ class HostSession {
  private:
   SessionKeys keys_;
   std::unique_ptr<SecureChannel> channel_;
-  UdpRateConfig rateConfig_;
   UdpRateController rate_;
   Pacer pacer_;
   RetransmitRing ring_;
@@ -121,6 +120,9 @@ class ClientSession {
   void SetRttMs(int ms);
   // Frames ready for the decoder, in an order it can use.
   std::vector<CompletedFrame> TakeDecodable(int64_t nowUs);
+  // A frame decoded from the SSH stream (VideoFrame with HAS_FRAME_SEQ): the
+  // UDP frames after it are decodable without a keyframe of their own.
+  void NoteDecoded(uint32_t frameSeq) { gate_.NoteDecoded(frameSeq); }
   // Whether NACKs are waiting to go out right away.
   bool HasUrgentFeedback(int64_t nowUs);
   // A MEDIA_FEEDBACK datagram with the pending NACKs (and a keyframe request

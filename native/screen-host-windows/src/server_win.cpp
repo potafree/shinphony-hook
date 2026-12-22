@@ -6,6 +6,7 @@
 #include <chrono>
 
 #include "screen_host/clock.h"
+#include "screen_host/udp_socket.h"
 
 namespace shs {
 
@@ -36,7 +37,7 @@ class SessionRunner : public std::enable_shared_from_this<SessionRunner> {
  public:
   SessionRunner(SOCKET s, proto::Reader reader, std::vector<proto::ClientMessage> early, proto::Hello hello,
                 DesktopState desktop, std::function<void(DesktopState)> desktopChanged,
-                std::function<DesktopState()> desktopNow, std::function<void()> onEnd)
+                std::function<DesktopState()> desktopNow, std::function<void()> onEnd, UdpBinding udp)
       : socket_(s),
         reader_(std::move(reader)),
         early_(std::move(early)),
@@ -44,7 +45,8 @@ class SessionRunner : public std::enable_shared_from_this<SessionRunner> {
         desktop_(desktop),
         desktopChanged_(std::move(desktopChanged)),
         desktopNow_(std::move(desktopNow)),
-        onEnd_(std::move(onEnd)) {}
+        onEnd_(std::move(onEnd)),
+        udp_(std::move(udp)) {}
 
   ~SessionRunner() { Join(); }
 
@@ -96,6 +98,18 @@ class SessionRunner : public std::enable_shared_from_this<SessionRunner> {
     ports.input = deps_.input.get();
     ports.desktopChanged = desktopChanged_;
     ports.desktopNow = desktopNow_;
+    if (udp_.enabled()) {
+      // The ticket's media socket (bindIp, Winsock): datagrams go to the strand.
+      ports.openUdp = [weak, binding = udp_]() -> std::unique_ptr<udp::UdpLink> {
+        return udp::OpenUdpLink(binding, [weak](std::vector<uint8_t> d, udp::Endpoint from) {
+          if (auto self = weak.lock()) {
+            self->Post([self, d = std::move(d), from] {
+              self->session_->OnDatagram(d.data(), d.size(), from, NowMicros());
+            });
+          }
+        });
+      };
+    }
     session_ = std::make_unique<Session>(std::move(ports));
 
     auto self = shared_from_this();
@@ -141,10 +155,11 @@ class SessionRunner : public std::enable_shared_from_this<SessionRunner> {
     for (;;) {
       std::vector<std::function<void()>> batch;
       auto wake = nextTick;
-      const int64_t due = session_->InputDueMicros();
-      if (due >= 0) {
-        const auto wait = std::chrono::microseconds(std::max<int64_t>(0, due - NowMicros()));
-        wake = std::min(wake, std::chrono::steady_clock::now() + wait);
+      const int64_t now = NowMicros();
+      for (const int64_t due : {session_->InputDueMicros(), session_->UdpDueMicros(now)}) {
+        if (due < 0) continue;
+        const auto wait = std::chrono::microseconds((std::max)(int64_t{0}, due - now));
+        wake = (std::min)(wake, std::chrono::steady_clock::now() + wait);
       }
       {
         std::unique_lock<std::mutex> lock(taskMu_);
@@ -155,6 +170,7 @@ class SessionRunner : public std::enable_shared_from_this<SessionRunner> {
         if (!session_->closed()) t();
       }
       if (!session_->closed()) session_->PumpInput(NowMicros());
+      if (!session_->closed()) session_->PumpUdp(NowMicros());
       if (std::chrono::steady_clock::now() >= nextTick) {
         if (!session_->closed()) session_->Tick(NowMicros());
         nextTick = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
@@ -226,6 +242,7 @@ class SessionRunner : public std::enable_shared_from_this<SessionRunner> {
   std::function<void(DesktopState)> desktopChanged_;
   std::function<DesktopState()> desktopNow_;
   std::function<void()> onEnd_;
+  UdpBinding udp_;
   SessionDeps deps_;
   std::unique_ptr<Session> session_;
 
@@ -353,7 +370,8 @@ void ScreenServer::PreAuth(SOCKET s) {
     return;
   }
   const proto::Hello* hello = msgs.empty() ? nullptr : std::get_if<proto::Hello>(&msgs[0]);
-  if (!hello || !gate_->Consume(hello->token, NowMicros())) {
+  UdpBinding udp;
+  if (!hello || !gate_->Consume(hello->token, NowMicros(), &udp)) {
     ByeAndClose(s, proto::ByeReason::kAuth, "auth");
     finish();
     return;
@@ -381,7 +399,8 @@ void ScreenServer::PreAuth(SOCKET s) {
                                                  desktop_ ? desktop_() : DesktopState::kActive, desktopChanged_, desktop_,
                                                  [this] {
                                                    if (sessionChanged_) sessionChanged_(false);
-                                                 });
+                                                 },
+                                                 std::move(udp));
       if (sessionChanged_) sessionChanged_(true);
       session_->Start(makeDeps_);
     }

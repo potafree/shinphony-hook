@@ -70,6 +70,9 @@ class ScreenHost {
     InputConnectorFactory input;
     // Per session pipeline and input; empty = the Linux ones.
     SessionDepsFactory sessionDeps;
+    // The UDP media socket for every ticket instead of the ticket's own
+    // bindIp (screen_host_run --udp-bind, loopback tests); empty: the ticket's.
+    UdpBinding udpOverride;
   };
 
   explicit ScreenHost(Options options);
