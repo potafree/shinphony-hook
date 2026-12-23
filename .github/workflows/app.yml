@@ -1,15 +1,26 @@
-# Hook App (Flutter, app/): analyze, unit tests, a Linux release build and a
-# headless smoke run. No secrets; runs only when
-# the app or this workflow changes.
+# Hook App (Flutter, app/): analyze, unit tests, Linux and Windows release
+# builds and a headless Linux smoke run. No secrets; runs when the app, its
+# linked native screen hosts, or this workflow changes.
 name: App
 
 on:
   push:
     branches: ["**"]
-    paths: ["app/**", "native/screen-host-core/**", "native/screen-host-linux/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "native/screen-host-core/**", "native/screen-host-linux/**", "native/screen-host-windows/**", ".github/workflows/app.yml"]
   pull_request:
-    paths: ["app/**", "native/screen-host-core/**", "native/screen-host-linux/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "native/screen-host-core/**", "native/screen-host-linux/**", "native/screen-host-windows/**", ".github/workflows/app.yml"]
   workflow_dispatch:
+    inputs:
+      linux_build_number:
+        description: "Linux Hook App build number (pubspec +N)"
+        required: false
+        default: "1"
+        type: string
+      windows_build_number:
+        description: "Windows Hook App build number (pubspec +N)"
+        required: false
+        default: "1"
+        type: string
 
 permissions:
   contents: read
@@ -47,7 +58,10 @@ jobs:
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
-      - run: flutter build linux --release
+      - name: Build Linux release
+        env:
+          BUILD_NUM: ${{ inputs.linux_build_number || '1' }}
+        run: flutter build linux --release --build-number "$BUILD_NUM"
       # The built app with --background (tray, no window), a fake CLI and a
       # temporary state dir under Xvfb, with a StatusNotifierWatcher on the
       # session bus: it must keep running and register a tray item with an icon
@@ -64,5 +78,39 @@ jobs:
         with:
           name: shinphony-hook-app-linux-amd64
           path: ${{ runner.temp }}/shinphony-hook-app-linux-amd64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  app-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.47.x
+          cache: true
+      - run: flutter pub get
+      - name: Build Windows release
+        env:
+          BUILD_NUM: ${{ inputs.windows_build_number || '1' }}
+        run: flutter build windows --release --build-number "$env:BUILD_NUM"
+      - name: Release zip (windows-amd64)
+        env:
+          BUILD_NUM: ${{ inputs.windows_build_number || '1' }}
+        run: |
+          $short = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)').Matches[0].Groups[1].Value
+          $zip = Join-Path $env:RUNNER_TEMP 'shinphony-hook-app-windows-amd64.zip'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tool\package_windows.ps1 build\windows\x64\runner\Release $zip
+          powershell -NoProfile -ExecutionPolicy Bypass -File tool\verify_windows_release.ps1 $zip -Arch amd64 -Version "$short+$env:BUILD_NUM"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shinphony-hook-app-windows-amd64
+          path: ${{ runner.temp }}/shinphony-hook-app-windows-amd64.zip
           if-no-files-found: error
           retention-days: 7
