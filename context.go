@@ -300,7 +300,7 @@ func captureContextWhy(parent context.Context, s *hookSource, event, dir string)
 	}
 	c := &localSnapshot{taskContext: taskContext{Version: 1, Agent: s.Agent, Thread: s.Thread, Title: title, Multiplexer: "tmux", Session: cleanLabel(p[5], 80), Window: cleanLabel(p[6], 80), Route: event, Binary: binary}, Socket: socket, ServerPID: p[0], SessionID: p[1], WindowID: p[2], PaneID: p[3], PanePID: p[4], AgentPID: s.ParentPID, AgentStart: started, AgentStartSource: startSource}
 	if text, e := run("capture-pane", "-p", "-J", "-t", s.Pane, "-S", "-8"); e == nil {
-		lines := strings.Split(strings.TrimSpace(text), "\n")
+		lines := strings.Split(strings.TrimSpace(hcFormattedDisplay(text)), "\n")
 		lines = lines[max(0, len(lines)-6):]
 		c.Preview = cleanText(strings.Join(lines, "\n"), 700)
 	}

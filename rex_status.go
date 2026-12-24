@@ -185,7 +185,7 @@ func (h agentEventsHandler) rexStatus(ctx context.Context, line []byte, instance
 	}
 	event = eventID("rex-status", instance, b.BlockID, id, r.State, r.UpdatedAt)
 	tr.event = event
-	title := excerpt(r.Msg, 80, false)
+	title := hcExcerpt(r.Msg, 80, false)
 	if title == "" {
 		title = app
 	}

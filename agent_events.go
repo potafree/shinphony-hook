@@ -372,11 +372,11 @@ func agentEventFromHook(agent string, h notifier.HookInfo, getenv func(string) s
 		e.Kind = "session_start"
 	case "UserPromptSubmit":
 		prompt := userPromptText(h.Prompt)
-		e.Kind, e.Armed, e.Body = "prompt", wantsNotify(prompt), excerpt(prompt, 200, true)
+		e.Kind, e.Armed, e.Body = "prompt", wantsNotify(prompt), hcExcerpt(prompt, 200, true)
 		if replies := questionReplies(h.Prompt); prompt == "" && len(replies) > 0 {
 			// The user answered the agent's question: say which, and the answer.
 			e.Title = excerpt("Answered: "+replies[0].Question, 80, false)
-			e.Body = excerpt(replies[0].Answer, 200, true)
+			e.Body = hcExcerpt(replies[0].Answer, 200, true)
 			if len(replies) > 1 {
 				e.Title = fmt.Sprintf("Answered %d questions", len(replies))
 				var lines []string
@@ -396,7 +396,7 @@ func agentEventFromHook(agent string, h notifier.HookInfo, getenv func(string) s
 		if h.Active {
 			return e, false
 		}
-		e.Kind, e.Title = "stop", excerpt(h.Reply, 80, false)
+		e.Kind, e.Title = "stop", hcExcerpt(h.Reply, 80, false)
 	case "PreToolUse":
 		// Installed only for the question tools; anything else is ignored.
 		if len(h.Questions) == 0 {
@@ -446,7 +446,7 @@ func agentEventFromHook(agent string, h notifier.HookInfo, getenv func(string) s
 		default:
 			return e, false
 		}
-		e.Title = excerpt(h.Message, 80, false)
+		e.Title = hcExcerpt(h.Message, 80, false)
 	case "SessionEnd":
 		e.Kind = "session_end"
 	default:
@@ -470,7 +470,7 @@ func agentEventFromAgy(h notifier.AgyHook, getenv func(string) string) (agentEve
 	case "PreInvocation":
 		// The explicit request may sit beyond the excerpt: decide on the whole
 		// original prompt, then bound only what travels.
-		e.Kind, e.Armed, e.Body = "invocation", wantsNotify(h.Prompt), excerpt(h.Prompt, 200, true)
+		e.Kind, e.Armed, e.Body = "invocation", wantsNotify(h.Prompt), hcExcerpt(h.Prompt, 200, true)
 	case "PreToolUse":
 		switch h.Tool {
 		case "ask_question":
@@ -491,7 +491,7 @@ func agentEventFromAgy(h notifier.AgyHook, getenv func(string) string) (agentEve
 			} else {
 				e.Title = excerpt("Allow "+what+"?", 80, false)
 			}
-			e.Body = excerpt(h.Reason, 200, true)
+			e.Body = hcExcerpt(h.Reason, 200, true)
 		default:
 			// An ordinary tool call proves nothing about waiting for the user,
 			// but agy may ask for its permission without any hook event: the
