@@ -51,6 +51,7 @@ export async function relayFor(ctx, env, laneName) {
   return new ProRelay({
     db: durableDatabase(ctx.storage), environment: apns.environment, verification,
     publicRegistration, allowReviewSandbox, freeTier: flag(env.FREE_TIER),
+    revalidateTtlMs: 86_400_000,
     // The second app bundle's topic is on unless SPIKE_TOPIC is '0' or 'false'.
     spikeTopic: !['0', 'false'].includes(String(env.SPIKE_TOPIC ?? '1')),
     purchaseEnvironment: policy.purchaseEnvironment,
@@ -84,21 +85,21 @@ export class RelayObject extends DurableObject {
     await this.ensure(request.headers.get('x-shinphony-lane'));
     const url = new URL(request.url);
     const reply = (status, data) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
-    // Global fixed-size guard, as the Node server had (never a per-IP map).
-    const minute = Math.floor(Date.now() / 60000);
-    if (minute !== this.window) { this.window = minute; this.requests = 0; }
-    if (++this.requests > 600) return reply(429, { error: 'busy' });
     try {
       // Admin-only, reachable solely through the entry Worker's checked route.
+      // Checked before the per-minute guard so operations endpoints stay reachable under load.
       if (url.pathname === '/__invite' && request.headers.get('x-shinphony-admin') === '1') {
         return Response.json(this.relay.invite(), { headers: { 'Cache-Control': 'no-store' } });
       }
       // Read-only operations view: counts and the latest delivery results (no tokens).
       if (url.pathname === '/__status' && request.headers.get('x-shinphony-admin') === '1') {
         const count = table => this.relay.get(`SELECT count(*) n FROM ${table}`).n;
+        const minute = Math.floor(Date.now() / 60000);
         return reply(200, {
           devices: count('devices'), hosts: count('hosts'), entitlements: count('entitlements'),
           inventories: count('inventories'),
+          requestsThisMinute: minute === this.window ? (this.requests ?? 0) : 0,
+          queuedEvents: this.relay.get("SELECT count(*) n FROM events WHERE state='queued'").n,
           events: this.relay.db.prepare(`SELECT state, apns_status, apns_reason, count(*) n FROM events
             GROUP BY state, apns_status, apns_reason`).all(),
         });
@@ -123,6 +124,10 @@ export class RelayObject extends DurableObject {
         try { data = await request.json(); } catch { return reply(400, { error: 'invalid_json' }); }
         return reply(200, this.import(data));
       }
+      // Global fixed-size guard, as the Node server had (never a per-IP map).
+      const minute = Math.floor(Date.now() / 60000);
+      if (minute !== this.window) { this.window = minute; this.requests = 0; }
+      if (++this.requests > 6000) return reply(429, { error: 'busy' });
       let body = {};
       const raw = await request.text();
       try { if (raw) body = JSON.parse(raw); } catch { return reply(400, { error: 'invalid_json' }); }
@@ -161,10 +166,15 @@ export class RelayObject extends DurableObject {
     return { imported: counts };
   }
 
-  // Deliver due events one at a time, then wake again for the next due one.
+  // Deliver due events in bounded batches, then wake again for the next due one.
   async alarm() {
     await this.ensure(null);
-    try { await this.relay.tick(); } finally { await this.schedule(); }
+    try {
+      const deadline = Date.now() + 2000;
+      for (let i = 0; i < 20 && Date.now() < deadline; i++) {
+        if (!(await this.relay.tick())) break;
+      }
+    } finally { await this.schedule(); }
   }
 
   async schedule() {
