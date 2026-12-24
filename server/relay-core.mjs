@@ -96,11 +96,8 @@ export class Relay {
     this.run('DELETE FROM invites WHERE expires <= ?', now);
     this.run('DELETE FROM pairs WHERE expires <= ?', now);
     this.run('DELETE FROM live_activities WHERE expires <= ?', now);
-    this.run("UPDATE events SET state='expired' WHERE state='queued' AND expires <= ?", now);
-    this.run("UPDATE events SET context_json=NULL, details_json=NULL, start_json=NULL WHERE state!='queued' AND (context_json IS NOT NULL OR details_json IS NOT NULL OR start_json IS NOT NULL)");
-    // The sealed envelope is kept only until delivery: it is never an archive.
-    this.run("UPDATE events SET e2e_json=NULL, route_json=NULL WHERE state!='queued' AND (e2e_json IS NOT NULL OR route_json IS NOT NULL)");
-    this.run('DELETE FROM events WHERE created < ?', now - 86400000);
+    this.run("UPDATE events SET state='expired', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE state='queued' AND expires <= ?", now);
+    this.run('DELETE FROM events WHERE created < ?', now - 7200000);
     this.run('DELETE FROM inventories WHERE received <= ?', now - 86400000);
     this.run('DELETE FROM session_states WHERE updated < ?', now - RUNNING_TTL * 3);
   }
@@ -179,7 +176,7 @@ export class Relay {
           return { ownerToken: body.ownerToken, environment: this.environment };
         }
       }
-      if (this.get('SELECT count(*) n FROM devices').n >= 1000) fail(503, 'capacity');
+      if (this.get('SELECT count(*) n FROM devices WHERE active=1').n >= 50000) fail(503, 'capacity');
       if (!this.get('SELECT key FROM invites WHERE key=? AND expires>?', hash(body.invite), now)) fail(401, 'invalid_invite');
       const ownerToken = body.ownerToken ?? secret(), id = secret();
       this.db.transaction(() => {
@@ -230,7 +227,7 @@ export class Relay {
       this.db.transaction(() => {
         if (!this.run('DELETE FROM pairs WHERE code=?', key).changes) fail(401, 'invalid_pair');
         // Re-pairing rotates the credential and cancels the old host's pending events.
-        this.run("UPDATE events SET state='revoked' WHERE device=? AND host=? AND state='queued'", pair.device, pair.host);
+        this.run("UPDATE events SET state='revoked', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE device=? AND host=? AND state='queued'", pair.device, pair.host);
         this.run('DELETE FROM live_activities WHERE device=? AND host=?', pair.device, pair.host);
         // The blob belongs to the credential being replaced: never serve it to
         // the phone under the new one (the Hook republishes at once).
@@ -248,7 +245,7 @@ export class Relay {
       this.run('DELETE FROM pairs WHERE device=? AND host=?', device.id, body.hostId);
       this.run('DELETE FROM session_states WHERE device=? AND host=?', device.id, body.hostId);
       this.run('DELETE FROM inventories WHERE device=? AND host=?', device.id, body.hostId);
-      this.run("UPDATE events SET state='revoked' WHERE device=? AND host=? AND state='queued'", device.id, body.hostId);
+      this.run("UPDATE events SET state='revoked', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE device=? AND host=? AND state='queued'", device.id, body.hostId);
       return { ok: true };
     }
     if (path === '/v1/events' && method === 'POST') {
@@ -283,7 +280,7 @@ export class Relay {
       if (this.get('SELECT count(*) n FROM events WHERE device=? AND created>?', host.device, now - 60000).n >= 60 ||
           this.get('SELECT count(*) n FROM events WHERE host_key=? AND created>?', hostKey, now - 3600000).n >= 600 ||
           this.get('SELECT count(*) n FROM events WHERE device=? AND created>?', host.device, now - 3600000).n >= 1200) fail(429, 'rate_limit');
-      if (this.get('SELECT count(*) n FROM events').n >= 100000) fail(503, 'capacity');
+      if (this.get("SELECT count(*) n FROM events WHERE state='queued'").n >= 10000) fail(503, 'capacity');
       this.run("INSERT INTO events (host_key,event_id,device,host,status,created,expires,due,attempts,state,context_json,details_json,e2e_json,route_json,host_ref,live_lines) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, ?, ?, ?)", hostKey, body.eventId, host.device, host.host, body.status, now, now + 300000, now, context ? JSON.stringify(context) : null, details ? JSON.stringify(details) : null, sealed ? JSON.stringify(sealed.e2e) : null, sealed?.route ? JSON.stringify(sealed.route) : null, sealed ? sealed.hostRef : null, sealed?.liveLines ? 1 : 0);
       if (sealed) {
         // One hostRef per pairing, learnt from the events it seals.
@@ -298,23 +295,23 @@ export class Relay {
     fail(404, 'not_found');
   }
   async tick() {
-    if (this.busy) return;
+    if (this.busy) return false;
     this.busy = true;
     try {
       this.clean();
-      this.run("UPDATE events SET state='expired' WHERE state='queued' AND expires<=?", this.now());
-      this.run("UPDATE events SET state='failed' WHERE state='queued' AND attempts>=3");
+      this.run("UPDATE events SET state='expired', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE state='queued' AND expires<=?", this.now());
+      this.run("UPDATE events SET state='failed', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE state='queued' AND attempts>=3");
       const event = this.get("SELECT * FROM events WHERE state='queued' AND due<=? ORDER BY due LIMIT 1", this.now());
-      if (!event) return;
+      if (!event) return false;
       const device = this.get('SELECT d.* FROM devices d JOIN hosts h ON d.id=h.device WHERE h.key=? AND h.active=1 AND d.active=1', event.host_key);
       if (!device) {
-        this.run("UPDATE events SET state='revoked' WHERE host_key=? AND event_id=?", event.host_key, event.event_id);
-        return;
+        this.run("UPDATE events SET state='revoked', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE host_key=? AND event_id=?", event.host_key, event.event_id);
+        return true;
       }
       if (!this.bundleEnabled(device.bundle)) {
         // Its topic is switched off: nothing goes to APNs for this device.
         this.run("UPDATE events SET state='failed', apns_reason='TopicDisabled', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE host_key=? AND event_id=?", event.host_key, event.event_id);
-        return;
+        return true;
       }
       // ActivityKit timestamps have second precision. Keep successive updates
       // ordered without inventing future timestamps or running an idle poll.
@@ -324,7 +321,7 @@ export class Relay {
       if (previousActivity?.last_timestamp >= Math.floor(this.now() / 1000)) {
         this.run('UPDATE events SET due=? WHERE host_key=? AND event_id=?',
           (previousActivity.last_timestamp + 1) * 1000, event.host_key, event.event_id);
-        return;
+        return true;
       }
       // Persist before network; process restart waits instead of immediately flooding APNs.
       const attempts = event.attempts + 1;
@@ -352,6 +349,7 @@ export class Relay {
         this.now() + 15000 * 2 ** attempts, Number.isInteger(result.status) ? result.status : null,
         /^[A-Za-z]{1,80}$/.test(result.reason ?? '') ? result.reason : null, event.host_key, event.event_id);
       if (state !== 'queued') this.run('UPDATE events SET context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE host_key=? AND event_id=?', event.host_key, event.event_id);
+      return true;
     } finally { this.busy = false; }
   }
 }

@@ -30,7 +30,7 @@ export function handleSshPairing(relay, method, path, auth, body) {
       if (!equal(existing.host_hash, body.hostHash) || !equal(existing.phone_hash, body.phoneHash) || existing.mode !== body.mode) fail(409, 'ssh_pair_exists');
       return { schema: 1, id: body.id, expires: existing.expires };
     }
-    if (relay.get('SELECT count(*) n FROM ssh_pair_sessions').n >= 200 || relay.get('SELECT count(*) n FROM ssh_pair_sessions WHERE created>?', now - 60000).n >= 20) fail(429, 'ssh_pair_capacity');
+    if (relay.get('SELECT count(*) n FROM ssh_pair_sessions').n >= 1000 || relay.get('SELECT count(*) n FROM ssh_pair_sessions WHERE created>?', now - 60000).n >= 120) fail(429, 'ssh_pair_capacity');
     const expires = now + 300000;
     relay.run(`INSERT INTO ssh_pair_sessions
       (id,host_hash,phone_hash,mode,created,expires,hello,key_request,receipt,acknowledgement)
