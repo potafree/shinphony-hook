@@ -354,7 +354,7 @@ func hcRowState(t hcTerminal, now time.Time) (state, source, message string, sin
 	case "idle":
 		return "idle", "mux", "", since
 	case "blocked":
-		return "question", "mux", excerpt(hcString(t.Status, "msg"), 120, false), since
+		return "question", "mux", hcExcerpt(hcString(t.Status, "msg"), 120, false), since
 	case "error":
 		return "failed", "mux", "", since
 	case "":
