@@ -27,7 +27,8 @@ export function createActivityTable(relay) {
     ['hosts', 'host_ref', 'TEXT'], ['hosts', 'live_lines', 'INTEGER'], ['live_activities', 'shown_session', 'TEXT'],
     ['live_activities', 'shown_at', 'INTEGER'], ['session_states', 'at', 'INTEGER'],
     ['session_states', 'title', 'TEXT'], ['hosts', 'counts_json', 'TEXT'], ['hosts', 'counts_at', 'INTEGER'],
-    ['live_activities', 'last_content', 'TEXT'], ['live_activities', 'last_push_at', 'INTEGER']]) {
+    ['live_activities', 'last_content', 'TEXT'], ['live_activities', 'last_push_at', 'INTEGER'],
+    ['live_activities', 'push_event_id', 'TEXT']]) {
     if (!relay.db.columns(table).includes(name)) relay.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
   }
 }
@@ -56,10 +57,10 @@ const sessionState = (category, status) =>
 
 // Which event the followed host's Live Activity shows next (F2,
 // iter-20261119-1830-trace-findings). A turn (anything but a lifecycle event)
-// takes the activity and names its session. On v1 a silent session_started or
+// takes the activity and names its session. A silent session_started or
 // session_ended never replaces the shown session: it updates the activity only
 // when that session is already the shown one. A lifecycle event without a
-// readable session never takes it. V2 lifecycle events update the host board.
+// readable session never takes it. Board delivery has its own push pointer.
 const lifecycleCategories = ['session_started', 'session_ended'];
 // How far ahead of the relay's clock an event's `at` may claim to be: a host
 // whose clock runs fast cannot hold the Live Activity on its event.
@@ -71,10 +72,10 @@ export const AT_SKEW_MS = 60000;
 // answers 'took', 'kept', or 'older_event' when it skipped the activity for
 // that reason, and nothing when no activity follows the host; the notification
 // itself is unaffected.
-export function showOnActivity(relay, device, host, eventId, details, at, multi = false) {
+export function showOnActivity(relay, device, host, eventId, details, at) {
   const row = relay.get('SELECT shown_session, shown_at FROM live_activities WHERE device=? AND host=?', device, host);
   if (!row) return undefined;
-  const lifecycle = !multi && lifecycleCategories.includes(details?.category);
+  const lifecycle = lifecycleCategories.includes(details?.category);
   if (lifecycle && !details.session) return 'kept';
   if (at !== undefined) {
     const touches = !lifecycle || row.shown_session === details.session;
@@ -84,11 +85,11 @@ export function showOnActivity(relay, device, host, eventId, details, at, multi 
     }
   }
   if (!lifecycle) {
-    relay.run('UPDATE live_activities SET latest_event_id=?, shown_session=?, shown_at=? WHERE device=? AND host=?',
+    relay.run('UPDATE live_activities SET latest_event_id=?, push_event_id=NULL, shown_session=?, shown_at=? WHERE device=? AND host=?',
       eventId, details?.session ?? null, at ?? null, device, host);
     return 'took';
   }
-  const changed = relay.run('UPDATE live_activities SET latest_event_id=?, shown_at=? WHERE device=? AND host=? AND shown_session=?',
+  const changed = relay.run('UPDATE live_activities SET latest_event_id=?, push_event_id=NULL, shown_at=? WHERE device=? AND host=? AND shown_session=?',
     eventId, at ?? null, device, host, details.session).changes;
   return Number(changed) > 0 ? 'took' : 'kept';
 }
@@ -184,7 +185,7 @@ export function queueActivitySync(relay, device, host, now) {
   relay.run(`INSERT INTO events (host_key,event_id,device,host,status,created,expires,due,attempts,state,context_json,details_json,host_ref,live_lines,live_only,counts_json)
     VALUES (?,?,?,?,?,?,?,?,0,'queued',NULL,?,?,?,1,?)`, row.key, eventId, device, host,
   attention ? 'attention' : failed ? 'failed' : 'completed', now, now + 300000, now, JSON.stringify(details), row.host_ref ?? null, row.live_lines ?? 0, countsJSON);
-  relay.run('UPDATE live_activities SET latest_event_id=? WHERE device=? AND host=?', eventId, device, host);
+  relay.run('UPDATE live_activities SET latest_event_id=?, push_event_id=NULL WHERE device=? AND host=?', eventId, device, host);
   return eventId;
 }
 // A row that still stands for an activity the phone may show. A registered
@@ -245,7 +246,7 @@ export function maybeAutoStart(relay, device, host, now, trigger) {
   relay.run(`INSERT INTO live_activities (device,activity_id,host,registration_key,expires,latest_event_id)
     VALUES (?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET activity_id=excluded.activity_id, host=excluded.host,
     registration_key=excluded.registration_key, token=NULL, expires=excluded.expires,
-    latest_event_id=excluded.latest_event_id, last_timestamp=0, shown_session=NULL, shown_at=NULL,last_content=NULL,last_push_at=NULL`,
+    latest_event_id=excluded.latest_event_id, push_event_id=NULL, last_timestamp=0, shown_session=NULL, shown_at=NULL,last_content=NULL,last_push_at=NULL`,
   device, PENDING + randomBytes(12).toString('hex'), host, hash(ticket), now + PENDING_START_TTL, eventId);
   const details = { category: attention ? 'approval_required' : failed ? 'error' : 'task_started', agent: lead.agent,
     project: lead.project, visibility: 'silent' };
@@ -281,7 +282,7 @@ export function handleActivity(relay, method, path, auth, body) {
     relay.run(`INSERT INTO live_activities (device,activity_id,host,registration_key,expires)
       VALUES (?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET activity_id=excluded.activity_id,
       host=excluded.host,registration_key=excluded.registration_key,token=NULL,
-      expires=excluded.expires,latest_event_id=NULL,last_timestamp=0,shown_session=NULL,shown_at=NULL,last_content=NULL,last_push_at=NULL`,
+      expires=excluded.expires,latest_event_id=NULL,push_event_id=NULL,last_timestamp=0,shown_session=NULL,shown_at=NULL,last_content=NULL,last_push_at=NULL`,
     device.id, body.activityId, body.hostId, hash(token), relay.now() + 8 * 3600000);
     return { registrationToken: token };
   }
@@ -565,11 +566,15 @@ export function rememberActivityPush(relay, row, request) {
 
 // Keep the notification itself on the ordinary delivery path. A non-urgent
 // activity-only copy uses the existing durable queue and its earliest due time.
-export function scheduleActivityUpdate(relay, event, now) {
+export function scheduleActivityUpdate(relay, event, now, selection) {
   const row = relay.get('SELECT * FROM live_activities WHERE device=? AND host=? AND expires>? AND token IS NOT NULL',
     event.device, event.host, now);
   if (!row) return;
   const previous = lastActivityContent(row);
+  // An idle session start on a host with no selected task has nothing to
+  // show. A count-changing lifecycle event may update an existing board,
+  // without replacing the legacy selected task or its tap identity.
+  if (selection === 'kept' && !previous && !row.latest_event_id && eventCounts(event)?.totalCount === 0) return;
   event.previousItems = previous?.items ?? [];
   const agg = event.host_ref && event.live_lines !== 1 ? undefined : aggregate(relay, event.device, event.host, now);
   const state = activityContent(event, Math.floor(now / 1000), agg);
@@ -584,19 +589,26 @@ export function scheduleActivityUpdate(relay, event, now) {
     event.device, event.host, pending.event_id);
   if (!urgent && streaming.has(details.category) && row.last_push_at != null &&
       now - row.last_push_at < 60000 && JSON.stringify(previous) === JSON.stringify(next)) {
-    relay.run('UPDATE live_activities SET latest_event_id=NULL WHERE device=? AND host=?', event.device, event.host);
+    // Empty is a deliberate suppression; NULL means use the selected event.
+    relay.run("UPDATE live_activities SET push_event_id='' WHERE device=? AND host=?", event.device, event.host);
     return;
   }
-  if (urgent) {
+  if (urgent && selection !== 'kept') {
     relay.run('UPDATE events SET urgent=1 WHERE host_key=? AND event_id=?', event.host_key, event.event_id);
+    relay.run('UPDATE live_activities SET push_event_id=? WHERE device=? AND host=?', event.event_id, event.device, event.host);
     return;
   }
   const eventId = 'sync-' + randomBytes(12).toString('hex');
+  // A lifecycle update that did not take the selected task keeps its event ID.
+  // Its own route points at another conversation, so use the host-level
+  // fallback just as follow-time sync does.
   relay.run(`INSERT INTO events (host_key,event_id,device,host,status,created,expires,due,attempts,state,
-    context_json,details_json,route_json,host_ref,live_lines,live_only,counts_json,source_event_id)
-    VALUES (?,?,?,?,?,?,?,?,0,'queued',?,?,?,?,?,3,?,?)`,
+    context_json,details_json,route_json,host_ref,live_lines,live_only,counts_json,source_event_id,urgent)
+    VALUES (?,?,?,?,?,?,?,?,0,'queued',?,?,?,?,?,3,?,?,?)`,
     event.host_key, eventId, event.device, event.host, event.status, event.created, event.expires,
-    Math.min(pending?.due ?? now + 5000, now + 5000), event.context_json, event.details_json,
-    event.route_json, event.host_ref, event.live_lines, event.counts_json, event.event_id);
-  relay.run('UPDATE live_activities SET latest_event_id=? WHERE device=? AND host=?', eventId, event.device, event.host);
+    urgent ? now : Math.min(pending?.due ?? now + 5000, now + 5000),
+    selection === 'kept' ? null : event.context_json, event.details_json,
+    selection === 'kept' ? null : event.route_json, event.host_ref, event.live_lines, event.counts_json,
+    selection === 'kept' ? row.latest_event_id ?? event.event_id : event.event_id, urgent ? 1 : 0);
+  relay.run('UPDATE live_activities SET push_event_id=? WHERE device=? AND host=?', eventId, event.device, event.host);
 }

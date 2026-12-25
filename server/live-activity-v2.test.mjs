@@ -201,5 +201,6 @@ test('v2 board delivery preserves the legacy selected session through lifecycle 
   assert.equal(selected().latest_event_id, 'helper');
   await f.drain();
   assert.equal(JSON.parse(f.pushes().at(-1).body).aps['content-state'].totalCount, 1);
+  assert.equal(JSON.parse(f.pushes().at(-1).body).aps['content-state'].eventId, 'helper');
   assert.equal(selected().latest_event_id, 'helper');
 });

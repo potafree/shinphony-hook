@@ -355,15 +355,17 @@ export class Relay {
           }
         }
         const at = body.at === undefined ? undefined : Math.min(body.at, now + AT_SKEW_MS);
-        if ((numeric || host.counts_json) && (host.counts_at == null || (at ?? now) >= host.counts_at)) {
+        const freshCounts = host.counts_at == null || (at ?? now) >= host.counts_at;
+        const countsJSON = numeric ? JSON.stringify(numeric) : null;
+        if ((numeric || host.counts_json) && freshCounts) {
           this.run('UPDATE hosts SET counts_json=?, counts_at=? WHERE device=? AND host=?',
-            numeric ? JSON.stringify(numeric) : null, at ?? now, host.device, host.host);
+            countsJSON, at ?? now, host.device, host.host);
         }
-        const live = showOnActivity(this, host.device, host.host, body.eventId, details, at, !!numeric);
+        const live = showOnActivity(this, host.device, host.host, body.eventId, details, at);
         recordSession(this, host.device, host.host, details, body.status, now, at);
-        if (numeric && live === 'took') {
+        if (numeric && freshCounts && (live === 'took' || (live === 'kept' && countsJSON !== host.counts_json))) {
           const event = this.get('SELECT * FROM events WHERE host_key=? AND event_id=?', hostKey, body.eventId);
-          scheduleActivityUpdate(this, event, now);
+          scheduleActivityUpdate(this, event, now, live);
         }
         maybeAutoStart(this, host.device, host.host, now, { category: details?.category, status: body.status });
         return { accepted: true, duplicate: false, ...(live ? { live } : {}) };
@@ -403,7 +405,7 @@ export class Relay {
       // ActivityKit timestamps have second precision. Keep successive updates
       // ordered without inventing future timestamps or running an idle poll.
       const previousActivity = this.get(`SELECT last_timestamp FROM live_activities
-        WHERE device=? AND host=? AND latest_event_id=? AND expires>? AND token IS NOT NULL`,
+        WHERE device=? AND host=? AND COALESCE(push_event_id,latest_event_id)=? AND expires>? AND token IS NOT NULL`,
       device.id, event.host, event.event_id, this.now());
       if (previousActivity?.last_timestamp >= Math.floor(this.now() / 1000)) {
         this.run('UPDATE events SET due=? WHERE host_key=? AND event_id=?',
@@ -416,7 +418,7 @@ export class Relay {
       let result;
       const activity = () => {
         const row = this.get(`SELECT * FROM live_activities
-          WHERE device=? AND host=? AND latest_event_id=? AND expires>? AND token IS NOT NULL`,
+          WHERE device=? AND host=? AND COALESCE(push_event_id,latest_event_id)=? AND expires>? AND token IS NOT NULL`,
         device.id, event.host, event.event_id, this.now());
         if (row) {
           event.previousItems = lastActivityContent(row)?.items ?? [];
