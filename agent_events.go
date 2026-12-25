@@ -82,7 +82,7 @@ func (e agentEvent) valid() bool {
 			return false
 		}
 	}
-	return (e.Agent == "claude" || e.Agent == "dsh" || e.Agent == "codex" || e.Agent == "agy") && agentEventKinds[e.Kind] &&
+	return (e.Agent == "claude" || e.Agent == "dsh" || e.Agent == "codex" || e.Agent == "agy" || e.Agent == "pi" || e.Agent == "omp") && agentEventKinds[e.Kind] &&
 		identifier.MatchString(e.Session) && (e.Mux == "" || e.Mux == "hc" || e.Mux == "rex" || e.Mux == "tmux" || e.Mux == "zellij" || e.Mux == "herdr" || e.Mux == "screen") &&
 		excerpt(e.Title, 80, false) == e.Title && excerpt(e.Body, 200, true) == e.Body && excerpt(e.Project, 64, false) == e.Project
 }
@@ -639,13 +639,15 @@ func newTracker() *tracker { return &tracker{sessions: map[string]*sessionState{
 
 // eventDetails is the relay's v2 agent-event projection (server/agent-event.mjs).
 type eventDetails struct {
-	Category   string `json:"category"`
-	Agent      string `json:"agent"`
-	Session    string `json:"session"`
-	Title      string `json:"title,omitempty"`
-	Body       string `json:"body,omitempty"`
-	Project    string `json:"project,omitempty"`
-	Visibility string `json:"visibility"`
+	Category   string              `json:"category"`
+	Agent      string              `json:"agent"`
+	Session    string              `json:"session"`
+	Title      string              `json:"title,omitempty"`
+	Body       string              `json:"body,omitempty"`
+	Project    string              `json:"project,omitempty"`
+	Visibility string              `json:"visibility"`
+	Counts     *liveActivityCounts `json:"counts,omitempty"`
+	TotalCount *int                `json:"totalCount,omitempty"`
 }
 
 type decision struct {
@@ -973,7 +975,49 @@ func (t *tracker) decide(e agentEvent, s settings, now time.Time) decision {
 	if !t.take(s.RateLimitPerMinute, now) {
 		return decision{Reason: "rate_limited"}
 	}
+	d.Counts, d.TotalCount = t.activityCountsLocked(now)
 	return decision{Status: status, ID: id, Details: d}
+}
+
+// liveActivityCounts is the entire readable multi-session projection of a
+// private event. Capture it at decision time so a retried event still describes
+// the session state at its original timestamp.
+type liveActivityCounts struct {
+	Working   int `json:"working"`
+	Attention int `json:"attention"`
+	Failed    int `json:"failed"`
+	Completed int `json:"completed"`
+}
+
+func (c liveActivityCounts) total() int {
+	return c.Working + c.Attention + c.Failed + c.Completed
+}
+
+func (c liveActivityCounts) valid(total int) bool {
+	return total >= 0 && total <= maxTrackedSessions && c.Working >= 0 && c.Working <= total &&
+		c.Attention >= 0 && c.Attention <= total && c.Failed >= 0 && c.Failed <= total &&
+		c.Completed >= 0 && c.Completed <= total && c.total() == total
+}
+
+func (t *tracker) activityCountsLocked(now time.Time) (*liveActivityCounts, *int) {
+	counts := &liveActivityCounts{}
+	for _, st := range t.sessions {
+		if now.Sub(st.seen) >= 2*time.Hour {
+			continue
+		}
+		switch st.state {
+		case "working":
+			counts.Working++
+		case "question", "approval":
+			counts.Attention++
+		case "failed":
+			counts.Failed++
+		case "done":
+			counts.Completed++
+		}
+	}
+	total := counts.total()
+	return counts, &total
 }
 
 // inventoryStateAfter maps a decision's category to the state a conversation row

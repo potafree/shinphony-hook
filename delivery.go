@@ -73,6 +73,7 @@ func taskContextOf(ctx context.Context) (taskContext, bool) {
 }
 
 type agentDetailsKey struct{}
+type activityCountsRefusedKey struct{}
 type credential struct {
 	Schema int    `json:"schema"`
 	Lane   string `json:"lane"`
@@ -124,16 +125,16 @@ func deliver(dir string, client *http.Client) sender {
 		snapshot, hasContext := taskContextOf(ctx)
 		// v2 agent-event details are top-level fields of the relay request.
 		details, hasDetails := ctx.Value(agentDetailsKey{}).(json.RawMessage)
+		var d eventDetails
+		if hasDetails && json.Unmarshal(details, &d) != nil {
+			return result{Code: "invalid_event"}
+		}
 		if c.E2E == nil && hasContext && snapshot.Agent == "rex" {
 			return result{Code: "rex_private_only", Trace: trace}
 		}
 		if c.E2E != nil {
 			// Private: the text is sealed to the phone and only the routing the
 			// relay needs stays readable.
-			var d eventDetails
-			if hasDetails && json.Unmarshal(details, &d) != nil {
-				return result{Code: "invalid_event"}
-			}
 			var context *taskContext
 			if hasContext {
 				context = &snapshot
@@ -181,7 +182,38 @@ func deliver(dir string, client *http.Client) sender {
 		if at > 0 {
 			fields["at"] = at
 		}
+		// Only the fixed numeric projection is added to a private request.
+		delete(fields, "counts")
+		delete(fields, "totalCount")
+		if d.Counts != nil && d.TotalCount != nil && d.Counts.valid(*d.TotalCount) && ctx.Value(activityCountsRefusedKey{}) != true {
+			fields["counts"], fields["totalCount"] = d.Counts, *d.TotalCount
+		}
 		body, _ := json.Marshal(fields)
+		if len(body) > 4096 && fields["liveLines"] == true {
+			// The sealed alert and route are complete. Fit the optional clear
+			// display text into the request without losing the aggregate.
+			if context, ok := fields["context"].(*taskContext); ok {
+				previewless := *context
+				previewless.Preview = ""
+				fields["context"] = &previewless
+				body, _ = json.Marshal(fields)
+			}
+			for _, key := range []string{"context", "project", "body", "title"} {
+				if len(body) <= 4096 {
+					break
+				}
+				delete(fields, key)
+				body, _ = json.Marshal(fields)
+			}
+		}
+		if len(body) > 4096 && fields["counts"] != nil {
+			delete(fields, "counts")
+			delete(fields, "totalCount")
+			body, _ = json.Marshal(fields)
+		}
+		if len(body) > 4096 {
+			return result{Code: "invalid_event", Trace: trace}
+		}
 		req, _ := http.NewRequestWithContext(ctx, "POST", deliveryRelayBase+prefix+"/v1/events", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+c.Token)
@@ -203,6 +235,10 @@ func deliver(dir string, client *http.Client) sender {
 				return result{Code: "accepted", Trace: trace}
 			}
 			return result{Code: "invalid_response", Retry: true, Trace: trace}
+		}
+		if resp.StatusCode == 400 && fields["counts"] != nil && trace.Relay.Error == "invalid_fields" &&
+			(trace.Relay.Field == "fields.counts" || trace.Relay.Field == "fields.totalCount") {
+			return send(context.WithValue(ctx, activityCountsRefusedKey{}, true), e)
 		}
 		if resp.StatusCode == 400 && c.E2E != nil {
 			// A relay without e2e support. Never degrade a private event to the

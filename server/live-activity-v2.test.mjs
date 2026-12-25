@@ -72,4 +72,96 @@ test('v2 updates coalesce, identical streaming ticks skip, urgent state pushes i
   e('urgent', 2, 'question', 'attention', 1); await f.drain();
   assert.equal(f.pushes().length, 3);
   assert.equal(f.pushes().at(-1).headers['apns-priority'], '10');
+  f.advance(1000); e('resolved', 3); await f.drain();
+  assert.equal(f.pushes().length, 4);
+  assert.equal(f.pushes().at(-1).headers['apns-priority'], '10');
+  f.advance(60000); e('refresh', 3); await f.drain();
+  f.advance(5000); await f.drain();
+  assert.equal(f.pushes().length, 5);
+  f.advance(1000); e('end', 0, 'session_ended'); await f.drain();
+  assert.equal(f.pushes().length, 6);
+  assert.equal(f.pushes().at(-1).headers['apns-priority'], '10');
+});
+
+test('sealed v2 event persists only numeric host state and follows with no items', async t => {
+  const f = fixture(t);
+  const envelope = { v: 1, epk: Buffer.alloc(32).toString('base64url'), n: Buffer.alloc(12).toString('base64url'), ct: Buffer.alloc(32).toString('base64url') };
+  const hostRef = Buffer.alloc(16).toString('base64url');
+  f.send('private', { category: 'question', status: 'attention', hostRef, e2e: envelope, routeE2E: envelope, silent: true,
+    agent: 'pi', title: 'Unreadable', session: '1'.repeat(32), project: 'Unreadable', counts, totalCount: 4 });
+  assert.equal(f.relay.get('SELECT count(*) n FROM session_states').n, 0);
+  const row = f.relay.get('SELECT * FROM events WHERE event_id=?', 'private');
+  assert.deepEqual(JSON.parse(row.details_json), { category: 'question', visibility: 'silent' });
+  assert.equal(row.context_json, null);
+  await f.drain();
+  const state = JSON.parse(f.pushes().at(-1).body).aps['content-state'];
+  assert.deepEqual(Object.keys(state).sort(), ['category', 'counts', 'eventId', 'hostRef', 'route', 'status', 'totalCount', 'updatedAt']);
+  assert.deepEqual(state.counts, counts);
+  assert.deepEqual(state.route, envelope);
+  assert.ok(!f.relay.get('SELECT last_content FROM live_activities').last_content.includes('Unreadable'));
+});
+
+test('both v2 fields must be bounded non-negative integers with consistent totals', t => {
+  const f = fixture(t);
+  for (const input of [{ counts }, { totalCount: 4 }, { counts, totalCount: 5 },
+    { counts: { ...counts, working: -1 }, totalCount: 2 },
+    { counts: { ...counts, title: 'bad' }, totalCount: 4 },
+    { counts: { ...counts, working: 0.5 }, totalCount: 3.5 }]) {
+    assert.throws(() => f.send('invalid', input), /invalid_fields/);
+  }
+  assert.equal(f.relay.get('SELECT count(*) n FROM events').n, 0);
+});
+test('CJK board trimming is deterministic and retains essential state for update and start', () => {
+  const items = Array.from({ length: 4 }, (_, i) => ({ id: String(i).repeat(16), status: 'working', agent: 'pi',
+    title: '界'.repeat(40), project: '界'.repeat(20), updatedAt: clock / 1000 }));
+  const context = { title: '界'.repeat(40), parentTitle: '界'.repeat(40), session: '界'.repeat(26), window: '界'.repeat(26),
+    preview: Array(4).fill('界'.repeat(58)).join('\n'), version: 1, agent: 'pi', multiplexer: 'hc', thread: 't'.repeat(64),
+    route: 'e'.repeat(64), binary: 'a'.repeat(64), parent: 't1', space: '界'.repeat(26) };
+  const route = { v: 1, epk: 'a'.repeat(43), n: 'a'.repeat(16), ct: 'a'.repeat(510) };
+  assert.equal(Buffer.byteLength(JSON.stringify(route)), 600);
+  const numeric = { counts: { working: 4, attention: 0, failed: 0, completed: 0 }, totalCount: 4 };
+  const event = { status: 'completed', event_id: 'e'.repeat(64), host_ref: 'a'.repeat(22), live_lines: 1, route_json: JSON.stringify(route),
+    context_json: JSON.stringify(context), details_json: JSON.stringify({ category: 'task_started', agent: 'pi',
+      title: '界'.repeat(80), body: '界'.repeat(200), project: '界'.repeat(64) }), counts_json: JSON.stringify(numeric),
+    aggregate: { items, running: items, attention: [], failed: [], completed: [] },
+    expires: clock + 300000, start_json: JSON.stringify({ hostId: 'host', hostName: 'Host', ticket: 't'.repeat(43), prefix: '' }) };
+  const input = { device: { start_token: 'a'.repeat(64) }, event, jwt: 'jwt', now: clock };
+  for (const make of [() => request(event), () => live.startActivityRequest(input), () => live.liveActivityRequest({
+    ...input, activity: { activity_id: 'a', token: 'a'.repeat(64), expires: clock + 300000 }, alert: true })]) {
+    const { body } = make();
+    assert.equal(body, make().body);
+    assert.ok(Buffer.byteLength(body) <= 3800, Buffer.byteLength(body));
+    const aps = JSON.parse(body).aps, state = aps['content-state'];
+    assert.equal(aps['stale-date'], aps.timestamp + 7200);
+    assert.equal(aps['relevance-score'], 60);
+    assert.equal(state.lines, undefined);
+    assert.equal(state.status, 'working');
+    assert.equal(state.updatedAt, clock / 1000);
+    assert.deepEqual(state.counts, numeric.counts);
+    assert.equal(state.totalCount, 4);
+    assert.equal(state.hostRef, event.host_ref);
+    assert.deepEqual(state.route, route);
+    assert.ok(state.items.length <= 4);
+    for (const item of state.items) assert.ok([...item.title].length >= 16);
+  }
+  const question = '界'.repeat(200);
+  const urgentEvent = { ...event, status: 'attention', details_json: JSON.stringify({ category: 'question', agent: 'pi',
+    title: '界'.repeat(80), body: question, project: '界'.repeat(64) }),
+    counts_json: JSON.stringify({ counts: { working: 3, attention: 1, failed: 0, completed: 0 }, totalCount: 4 }) };
+  const urgent = live.liveActivityRequest({ ...input, event: urgentEvent, activity: { activity_id: 'a', token: 'a'.repeat(64),
+    expires: clock + 300000 }, alert: true });
+  assert.ok(Buffer.byteLength(urgent.body) <= 3800, Buffer.byteLength(urgent.body));
+  assert.equal(JSON.parse(urgent.body).aps['content-state'].summary, question);
+});
+test('legacy hook event without counts still generates the original content fields', async t => {
+  const f = fixture(t);
+  f.send('legacy', { category: 'task_started', agent: 'codex', session: '1'.repeat(32), title: 'Build', project: 'Example' });
+  await f.drain();
+  const state = JSON.parse(f.pushes()[0].body).aps['content-state'];
+  assert.equal(state.status, 'working');
+  assert.equal(state.title, 'Build');
+  assert.equal(state.agent, 'codex');
+  assert.equal(state.project, 'Example');
+  assert.equal(state.contextJSON, '');
+  assert.equal(state.category, 'task_started');
 });
