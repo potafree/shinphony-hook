@@ -2,6 +2,7 @@
 // Never trust hasPro, a decoded-but-unverified JWT, or an old pre-refund proof.
 import { AppStoreServerAPIClient, SignedDataVerifier, Environment, Type } from '@apple/app-store-server-library';
 import { createHash } from 'node:crypto';
+import { rateLimitError } from './rate-limit.mjs';
 
 const appleRootHashes = new Set([
   'c2b9b042dd57830e7d117dac55ac8ae19407d38e41d88f3215bc3a890444a050',
@@ -73,7 +74,7 @@ export class ProVerification {
   }
   async exclusive(action) {
     // No unbounded request queue, retry, cache, background job or idle timer.
-    if (this.busy) reject('verification_busy', 429);
+    if (this.busy) throw rateLimitError('verification_busy');
     this.busy = true;
     try { return await action(); }
     catch (error) {
@@ -134,7 +135,7 @@ export class EnvironmentProVerification {
     reject('pro_required');
   }
   async exclusive(operation) {
-    if (this.busy) reject('verification_busy', 429);
+    if (this.busy) throw rateLimitError('verification_busy');
     this.busy = true;
     try { return await operation(); } finally { this.busy = false; }
   }

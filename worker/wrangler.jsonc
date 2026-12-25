@@ -14,5 +14,12 @@
   "rules": [{ "type": "Data", "globs": ["**/*.cer"] }],
   "durable_objects": { "bindings": [{ "name": "RELAY", "class_name": "RelayObject" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelayObject"] }],
+  "ratelimits": [
+    { "name": "RL_EVENT_TOKEN", "namespace_id": "1001", "simple": { "limit": 120, "period": 60 } },
+    { "name": "RL_IP_FLOOD", "namespace_id": "1002", "simple": { "limit": 1200, "period": 60 } },
+    { "name": "RL_REGISTER_IP", "namespace_id": "1003", "simple": { "limit": 10, "period": 60 } },
+    { "name": "RL_PAIR_IP", "namespace_id": "1004", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_UNAUTH_IP", "namespace_id": "1005", "simple": { "limit": 30, "period": 60 } }
+  ],
   "vars": { "FREE_TIER": "1", "SPIKE_TOPIC": "1" }
 }
