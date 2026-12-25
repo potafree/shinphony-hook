@@ -180,3 +180,26 @@ test('a coalesced activity copy does not consume another event admission', async
   assert.equal(send('third', 3).accepted, true);
   assert.throws(() => send('blocked', 4), /rate_limit/);
 });
+
+test('v2 board delivery preserves the legacy selected session through lifecycle and coalescing', async t => {
+  const f = fixture(t);
+  const active = '1'.repeat(32), helper = '2'.repeat(32);
+  const one = { working: 1, attention: 0, failed: 0, completed: 0 };
+  const two = { ...one, working: 2 };
+  const selected = () => f.relay.get('SELECT latest_event_id, shown_session FROM live_activities');
+  f.send('idle', { category: 'session_started', agent: 'pi', session: active,
+    counts: { ...one, working: 0 }, totalCount: 0 });
+  assert.equal(selected().latest_event_id, null);
+  f.send('main', { category: 'task_started', agent: 'pi', session: active, counts: one, totalCount: 1 });
+  await f.drain();
+  f.advance(1000);
+  f.send('helper', { category: 'task_started', agent: 'omp', session: helper, counts: two, totalCount: 2 });
+  assert.equal(selected().latest_event_id, 'helper');
+  assert.equal(selected().shown_session, helper);
+  f.advance(1000);
+  assert.equal(f.send('main-end', { category: 'session_ended', agent: 'pi', session: active, counts: one, totalCount: 1 }).live, 'kept');
+  assert.equal(selected().latest_event_id, 'helper');
+  await f.drain();
+  assert.equal(JSON.parse(f.pushes().at(-1).body).aps['content-state'].totalCount, 1);
+  assert.equal(selected().latest_event_id, 'helper');
+});
