@@ -201,6 +201,12 @@ func (h agentEventsHandler) rexStatus(ctx context.Context, line []byte, instance
 	tr.add(at, "decision", "ok", "", map[string]any{"status": status, "category": category, "visibility": visibility, "title": d.Title, "project": d.Project})
 	tr.add(at, "route", "ok", "", routeTraceData(c))
 	payload, _ := json.Marshal(d)
+	defer h.q.channels.guard()()
+	local, suppress := h.q.routeChannels(Event{ID: event, Status: status}, d, at)
+	if suppress {
+		tr.add(at, "deliver", "skip", "deliver.relay_disabled", map[string]any{"destinations": local})
+		return
+	}
 	profiles, err := h.profiles()
 	if err != nil {
 		tr.add(at, "deliver", "fail", "deliver.pairings_unavailable", nil)
@@ -214,7 +220,7 @@ func (h agentEventsHandler) rexStatus(ctx context.Context, line []byte, instance
 			return
 		}
 	}
-	tr.add(at, "deliver", "ok", "deliver.queued", map[string]any{"destinations": len(profiles)})
+	tr.add(at, "deliver", "ok", "deliver.queued", map[string]any{"destinations": len(profiles) + local})
 	h.wake()
 }
 

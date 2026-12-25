@@ -9,8 +9,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -178,5 +180,60 @@ func TestDispatcherDedupAndBound(t *testing.T) {
 	}
 	if state, _ := d.State("overflow"); state != "failed" {
 		t.Fatal("overflow not tracked")
+	}
+}
+
+func TestGuardedDialChecksResolvedAddresses(t *testing.T) {
+	dial := guardedDial(false, false)
+	conn, err := dial(context.Background(), "tcp", "localhost:1")
+	if conn != nil {
+		conn.Close()
+		t.Fatal("loopback connected without opt-in")
+	}
+	if !errors.Is(err, errBlocked) {
+		t.Fatal("resolved loopback not blocked")
+	}
+}
+
+func TestRedirectRefused(t *testing.T) {
+	var received atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { received.Add(1) }))
+	defer destination.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	c := ChannelConfig{Type: "webhook", URL: server.URL, AllowInsecureHTTP: true}
+	if code := Send(context.Background(), c, Event{Title: "test"}); code != "channel_blocked_host" || received.Load() != 0 {
+		t.Fatal(code, received.Load())
+	}
+}
+
+func TestFallbackTriggerPolicy(t *testing.T) {
+	c := ChannelConfig{Enabled: true, Mode: "fallback_on_429"}
+	e := Event{Status: "attention"}
+	if c.Accepts(e, "") || c.Accepts(e, "rate_limited") || !c.Accepts(e, "free_daily_limit") {
+		t.Fatal("fallback defaults wrong")
+	}
+	e.Silent = true
+	if c.Accepts(e, "free_daily_limit") {
+		t.Fatal("silent fallback alert")
+	}
+	c.IncludeSilent = true
+	if !c.Accepts(e, "free_daily_limit") {
+		t.Fatal("silent opt-in ignored")
+	}
+}
+
+func TestReservedHeaders(t *testing.T) {
+	for _, headers := range []map[string]string{
+		{"Host": "example.invalid"}, {"content-type": "application/json"},
+		{"x-shinphony-signature-256": "value"}, {"X-Test": "first", "x-test": "second"},
+		{"X-Test": "invalid\r\nvalue"},
+	} {
+		c := ChannelConfig{Type: "webhook", URL: "https://example.invalid", Headers: headers}
+		if _, err := request(context.Background(), c, Event{Title: "test"}); err == nil {
+			t.Fatal("unsafe header accepted")
+		}
 	}
 }

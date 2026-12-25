@@ -106,6 +106,9 @@ func run() error {
 	}
 	args := flags.Args()
 	if sshPairSelected(args) {
+		if !readChannels(*dir).RelayEnabled {
+			return errors.New("relay_disabled")
+		}
 		return sshPairCLI(args[1:], os.Stdin, os.Stdout)
 	}
 	if len(args) > 0 && args[0] == "trace" {
@@ -129,6 +132,12 @@ func run() error {
 	defer setPrivateRepairRoots(*dir, *creds)()
 	defer notifier.SetRepairDirectory(*creds, noteStateDirRepair)()
 	defer flushStateDirRepairs(*dir)
+	if len(args) > 0 && args[0] == "channel" {
+		return channelCLI(*dir, args[1:], os.Stdout)
+	}
+	if len(args) > 1 && args[0] == "setup" && args[1] == "--local-only" {
+		return setupLocalCLI(*dir, *creds, args[2:])
+	}
 	if len(args) == 3 && args[0] == "set" {
 		if err = prepareDir(*dir); err != nil {
 			return stateDirectoryError(err)
@@ -391,6 +400,8 @@ func serve(ctx context.Context, dir string, send sender, credentialDirs ...strin
 	// the answer's critical path, and never a reason to stop the service.
 	q.trace = openTraceStore(dir)
 	defer q.trace.close()
+	q.channels = newChannelRuntime(ctx, dir, q)
+	defer q.channels.dispatcher.Close()
 	defer traceStateDirRepairs(q.trace)()
 	// Waiting markers belong to the tracker of the run that wrote them.
 	clearWaiting(dir)
@@ -452,8 +463,19 @@ func serve(ctx context.Context, dir string, send sender, credentialDirs ...strin
 		// An event only arms a debounced rebuild through a buffered channel: no
 		// listing, no lock and no wait on the path that answers the hook.
 		wakeInventory = publisher.Wake
+		publisher.Enabled = q.channels.relayAllowed
+		sendInventory := publisher.Send
+		publisher.Send = func(ctx context.Context, target inventoryTarget, envelope e2eEnvelope) (int, error) {
+			q.channels.egress.RLock()
+			defer q.channels.egress.RUnlock()
+			if !q.channels.relayAllowed() {
+				return 0, errors.New("relay_disabled")
+			}
+			return sendInventory(ctx, target, envelope)
+		}
 		go publisher.run(ctx)
 	}
+	q.channels.register(mux, q, wakeInventory)
 	if len(credentialDirs) > 0 {
 		manager := notifier.Manager{Directory: credentialDirs[0]}
 		registerSetup(mux, q, manager, wakeInventory)
@@ -487,11 +509,17 @@ func serve(ctx context.Context, dir string, send sender, credentialDirs ...strin
 			}
 			status, details := n.details()
 			payload, _ := json.Marshal(details)
+			defer q.channels.guard()()
+			local, suppress := q.routeChannels(Event{ID: n.EventID, Status: status}, details, time.Now())
+			if suppress {
+				json.NewEncoder(w).Encode(map[string]any{"queued": local > 0, "destinations": local, "reason": "relay_disabled"})
+				return
+			}
 			q.profileMu.Lock()
 			defer q.profileMu.Unlock()
 			profiles, err := manager.Profiles()
 			if err != nil || len(profiles) == 0 {
-				json.NewEncoder(w).Encode(map[string]any{"queued": false, "reason": "not_paired"})
+				json.NewEncoder(w).Encode(map[string]any{"queued": local > 0, "destinations": local, "reason": "not_paired"})
 				return
 			}
 			for _, profile := range profiles {
@@ -504,24 +532,9 @@ func serve(ctx context.Context, dir string, send sender, credentialDirs ...strin
 			case wake <- struct{}{}:
 			default:
 			}
-			json.NewEncoder(w).Encode(map[string]any{"queued": true, "destinations": len(profiles)})
-		})
-		mux.HandleFunc("GET /v1/notify/{id}", func(w http.ResponseWriter, r *http.Request) {
-			id := r.PathValue("id")
-			if !identifier.MatchString(id) {
-				http.Error(w, "invalid_event", 400)
-				return
-			}
-			state, code, err := q.eventState(id)
-			if err != nil {
-				http.Error(w, "not_found", 404)
-				return
-			}
-			json.NewEncoder(w).Encode(map[string]string{"state": state, "code": code})
+			json.NewEncoder(w).Encode(map[string]any{"queued": true, "destinations": len(profiles) + local})
 		})
 		mux.HandleFunc("POST /v1/hooks", func(w http.ResponseWriter, r *http.Request) {
-			q.profileMu.Lock()
-			defer q.profileMu.Unlock()
 			r.Body = http.MaxBytesReader(w, r.Body, 4096)
 			d := json.NewDecoder(r.Body)
 			d.DisallowUnknownFields()
@@ -536,6 +549,14 @@ func serve(ctx context.Context, dir string, send sender, credentialDirs ...strin
 				json.NewEncoder(w).Encode(map[string]any{"queued": false, "reason": "turn_is_not_task"})
 				return
 			}
+			defer q.channels.guard()()
+			local, suppress := q.routeChannels(Event{ID: e.ID, Status: e.Status}, nil, time.Now())
+			if suppress {
+				json.NewEncoder(w).Encode(map[string]any{"queued": local > 0, "destinations": local})
+				return
+			}
+			q.profileMu.Lock()
+			defer q.profileMu.Unlock()
 			profiles, err := manager.Profiles()
 			if err != nil {
 				http.Error(w, "pairings_unavailable", 503)
@@ -562,16 +583,29 @@ func serve(ctx context.Context, dir string, send sender, credentialDirs ...strin
 			if c != nil {
 				location = "resolved"
 			}
-			json.NewEncoder(w).Encode(map[string]any{"queued": true, "destinations": len(profiles), "contextStatus": location})
+			json.NewEncoder(w).Encode(map[string]any{"queued": true, "destinations": len(profiles) + local, "contextStatus": location})
 		})
 	}
+	mux.HandleFunc("GET /v1/notify/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if !identifier.MatchString(id) {
+			http.Error(w, "invalid_event", 400)
+			return
+		}
+		state, code, err := q.notificationState(id)
+		if err != nil {
+			http.Error(w, "not_found", 404)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"state": state, "code": code})
+	})
 	mux.HandleFunc("GET /v1/doctor", func(w http.ResponseWriter, r *http.Request) {
 		entries, err := q.diagnostics()
 		if err != nil {
 			http.Error(w, "storage_unavailable", 503)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"schema": 1, "version": hookVersion(), "service": "running", "recent": entries, "deliveryVerified": false, "codexBackend": diagnoseCodex(), "traceFailures": q.trace.failed()})
+		json.NewEncoder(w).Encode(map[string]any{"schema": 1, "version": hookVersion(), "service": "running", "recent": entries, "deliveryVerified": false, "codexBackend": diagnoseCodex(), "traceFailures": q.trace.failed(), "channels": q.channels.summary()})
 	})
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
 		counts, err := q.counts()
@@ -592,7 +626,7 @@ func serve(ctx context.Context, dir string, send sender, credentialDirs ...strin
 				agents = records
 			}
 		}
-		json.NewEncoder(w).Encode(map[string]any{"schema": 1, "version": hookVersion(), "releaseSequence": sequence(), "apiVersion": 2, "setupJobs": len(credentialDirs) > 0, "service": "running", "queue": counts, "deliveryVerified": false, "executable": exe, "credentialsDirectory": creds, "update": updateProgress(dir), "updatesConfigured": updatesConfigured(dir), "agents": agents, "trace": q.trace.status()})
+		json.NewEncoder(w).Encode(map[string]any{"schema": 1, "version": hookVersion(), "releaseSequence": sequence(), "apiVersion": 2, "setupJobs": len(credentialDirs) > 0, "service": "running", "queue": counts, "deliveryVerified": false, "executable": exe, "credentialsDirectory": creds, "update": updateProgress(dir), "updatesConfigured": updatesConfigured(dir), "agents": agents, "trace": q.trace.status(), "channels": q.channels.summary()})
 	})
 	mux.HandleFunc("POST /v1/events", func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
@@ -601,6 +635,12 @@ func serve(ctx context.Context, dir string, send sender, credentialDirs ...strin
 		var e Event
 		if dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || !e.valid() {
 			http.Error(w, "invalid_event", 400)
+			return
+		}
+		defer q.channels.guard()()
+		local, suppress := q.routeChannels(e, nil, time.Now())
+		if suppress {
+			json.NewEncoder(w).Encode(map[string]any{"queued": local > 0, "destinations": local})
 			return
 		}
 		inserted, err := q.enqueue(e, time.Now().Unix())

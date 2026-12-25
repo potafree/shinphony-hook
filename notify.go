@@ -54,7 +54,7 @@ func notifyCLI(dir string, args []string, stdin io.Reader, stderr io.Writer) int
 	source := fs.String("source", "", "what sent it, shown with the notification")
 	isErr := fs.Bool("error", false, "report a failure")
 	silent := fs.Bool("silent", false, "update the inbox without a visible push")
-	strict := fs.Bool("strict", false, "wait until the relay accepts it; exit 1 if dropped")
+	strict := fs.Bool("strict", false, "wait until a destination accepts it; exit 1 if dropped")
 	if fs.Parse(args) != nil {
 		return 2
 	}

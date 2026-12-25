@@ -21,7 +21,7 @@ func TestJobsPersistAndReportInterruptions(t *testing.T) {
 	if err := q.initJobs(); err != nil {
 		t.Fatal(err)
 	}
-	j := setupRequest{"j", "codex", "p", "sandbox", "host"}
+	j := setupRequest{"j", "codex", "p", "sandbox", "host", false}
 	r, err := q.submit(j)
 	if err != nil || r.State != "queued" {
 		t.Fatal(r, err)
@@ -97,7 +97,7 @@ func TestAsyncSetupAndHooks(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	for _, agent := range []string{"codex", "claude", "dsh"} {
-		payload, _ := json.Marshal(setupRequest{"setup-" + agent, agent, "phone", "sandbox", "host"})
+		payload, _ := json.Marshal(setupRequest{"setup-" + agent, agent, "phone", "sandbox", "host", false})
 		resp, err := client.Post("http://local/v1/setup", "application/json", bytes.NewReader(payload))
 		if err != nil {
 			t.Fatal(err)
@@ -192,7 +192,7 @@ func TestCodexHooksNeedReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer q.db.Close()
-	if _, err = q.submit(setupRequest{"j1", "codex", "p", "sandbox", "host"}); err != nil {
+	if _, err = q.submit(setupRequest{"j1", "codex", "p", "sandbox", "host", false}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = q.processJob(func(setupRequest) error { return setupNotice("codex_hooks_need_review") }); err != nil {

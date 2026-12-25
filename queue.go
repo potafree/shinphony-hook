@@ -48,6 +48,7 @@ type item struct {
 type queue struct {
 	db        *sql.DB
 	profileMu sync.Mutex
+	channels  *channelRuntime
 	// trace is the event trace ring (trace.go); nil records nothing.
 	trace *traceStore
 	// retire moves a dead pairing's credential away (pairing_health.go); nil
