@@ -123,7 +123,8 @@ export function recordSession(relay, device, host, details, status, now, at) {
   return undefined;
 }
 
-const band = status => ({ attention: 0, failed: 1, working: 2, completed: 3 })[status] ?? 4;
+const urgencyBands = { attention: 0, failed: 1, working: 2, completed: 3 };
+const band = status => Object.hasOwn(urgencyBands, status) ? urgencyBands[status] : 4;
 
 export function stabilizeOrder(previousItems, incomingItems, maxCount = 4) {
   const unique = new Map();

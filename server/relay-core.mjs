@@ -171,10 +171,11 @@ export class Relay {
   freeEvent(_host) { return false; }
   validEventAuth(auth) { return typeof auth === 'string' && auth.length === 43; }
 
-  // The covering time indexes supply the Lth newest row directly, even when
-  // a tier change makes the existing population larger than the new limit.
+  // The time indexes supply the Lth newest event directly, even when a tier
+  // change makes the population larger than the new limit. A delayed activity
+  // copy belongs to an already admitted event.
   rollingReset(column, key, now, windowMs, limit) {
-    const row = this.get(`SELECT created FROM events WHERE ${column}=? AND created>?
+    const row = this.get(`SELECT created FROM events WHERE ${column}=? AND created>? AND live_only IS NOT 3
       ORDER BY created DESC LIMIT 1 OFFSET ?`, key, now - windowMs, limit - 1);
     return row ? row.created + windowMs : 0;
   }
@@ -435,6 +436,10 @@ export class Relay {
         this.run('UPDATE devices SET active=0 WHERE id=? AND token=?', device.id, device.token);
       }
       const state = result.accepted ? 'accepted' : result.retryable && attempts < 3 && this.now() < event.expires ? 'queued' : 'failed';
+      if (event.live_only === 3 && state !== 'queued') {
+        this.run('DELETE FROM events WHERE host_key=? AND event_id=? AND live_only=3', event.host_key, event.event_id);
+        return true;
+      }
       const erase = state === 'queued' ? '' :
         ', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL';
       this.run(`UPDATE events SET state=?, due=?, apns_status=?, apns_reason=?${erase}
