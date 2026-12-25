@@ -20,6 +20,13 @@ export function durableDatabase(storage) {
     columns: table => sql.exec(`PRAGMA table_info(${table})`).toArray().map(row => row.name),
     // Synchronous and atomic; throwing rolls back (BEGIN/COMMIT are not allowed).
     transaction: fn => storage.transactionSync(fn),
+    // SQLite-backed Durable Object Storage: the synchronous KV marker shares
+    // the transaction with the prune, and survives eviction of the relay.
+    pruneFreeUsage: day => storage.transactionSync(() => {
+      if (storage.kv.get('freeUsagePrunedDay') === day) return;
+      sql.exec('DELETE FROM free_usage WHERE day < ?', day - 1).toArray();
+      storage.kv.put('freeUsagePrunedDay', day);
+    }),
     close: () => {},
   };
 }

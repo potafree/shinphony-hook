@@ -2,12 +2,13 @@
 // coordinated app protocol/body limits, backup and migration acceptance.
 import { createHash, randomBytes } from 'node:crypto';
 import { activityTicket } from './live-activity.mjs';
+import { rateLimitError } from './rate-limit.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const secret = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
-const deny = (code, status = 403) => { throw Object.assign(new Error(code), { code, status }); };
+const deny = (code, status = 403) => { if (status === 429) throw rateLimitError(code); throw Object.assign(new Error(code), { code, status }); };
 // Free tier (2026-11 pricing): devices without a purchase proof get agent
-// push + Live Activity at 10 events per minute; Pro keeps the base 60.
+// push + Live Activity at a lower admission rate; Pro keeps the base limits.
 export const FREE_EVENTS_PER_MINUTE = 10;
 const isFree = binding => binding?.tier === 'free';
 
@@ -52,9 +53,10 @@ export const withPro = Base => class ProRelay extends Base {
     return environment === this.purchaseEnvironment || (this.allowReviewSandbox && environment === 'Sandbox');
   }
   budget() {
-    const window = Math.floor(this.now() / 60000);
+    const now = this.now();
+    const window = Math.floor(now / 60000);
     if (window !== this.verificationWindow) { this.verificationWindow = window; this.verificationCount = 0; }
-    if (++this.verificationCount > 120) deny('verification_rate_limit', 429);
+    if (++this.verificationCount > 120) throw rateLimitError('verification_rate_limit', { now, resetsAt: (window + 1) * 60000 });
   }
   async serializeVerification(fn) {
     if (this.verifyActive) {
@@ -103,6 +105,11 @@ export const withPro = Base => class ProRelay extends Base {
     const key = `${deviceId}\0${saved.binding}`;
     const inflight = this.inFlightRevalidate.get(key);
     if (inflight) return inflight;
+    const ensureCurrent = () => {
+      const current = this.get('SELECT binding FROM entitlements WHERE device=?', deviceId);
+      if (!current || current.binding !== saved.binding) deny('authorization_changed', 409);
+      return !!this.get('SELECT id FROM devices WHERE id=? AND active=1', deviceId);
+    };
     const promise = (async () => {
       let binding;
       try {
@@ -113,15 +120,14 @@ export const withPro = Base => class ProRelay extends Base {
         if (!this.accepts(binding.environment) || binding.environment !== parsed.environment) deny('pro_required');
       } catch (error) {
         if (error.code === 'pro_required') {
-          const fallback = this.revokePro(deviceId);
-          if (fallback) return fallback;
+          if (ensureCurrent()) {
+            const fallback = this.revokePro(deviceId);
+            if (fallback) return fallback;
+          }
         }
         throw error;
       }
-      const current = this.get('SELECT binding FROM entitlements WHERE device=?', deviceId);
-      if (!current || current.binding !== saved.binding || !this.get('SELECT id FROM devices WHERE id=? AND active=1', deviceId)) {
-        deny('authorization_changed', 409);
-      }
+      if (!ensureCurrent()) deny('authorization_changed', 409);
       this.run('UPDATE entitlements SET binding=? WHERE device=? AND binding=?', JSON.stringify(binding), deviceId, saved.binding);
       return binding;
     })();
@@ -130,6 +136,20 @@ export const withPro = Base => class ProRelay extends Base {
     finally {
       if (this.inFlightRevalidate.get(key) === promise) this.inFlightRevalidate.delete(key);
     }
+  }
+  validEventAuth(auth) { return secret(auth); }
+  freeEvent(host) {
+    // Admission uses the current local binding. Dispatch still verifies before APNs.
+    // This runs inside the base relay's synchronous admission transaction.
+    const entitlement = this.get('SELECT binding FROM entitlements WHERE device=?', host.device);
+    if (!entitlement) deny('pro_required');
+    const free = isFree(JSON.parse(entitlement.binding));
+    if (free && !this.freeTier) deny('pro_required');
+    return free;
+  }
+  inventoryInterval(host) {
+    const entitlement = this.get('SELECT binding FROM entitlements WHERE device=?', host.device);
+    return entitlement && isFree(JSON.parse(entitlement.binding)) ? this.freeInventoryMinIntervalMs : super.inventoryInterval(host);
   }
   async handle(method, path, auth, body = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) deny('invalid_fields', 400);
@@ -229,19 +249,6 @@ export const withPro = Base => class ProRelay extends Base {
       const pair = this.get('SELECT device FROM pairs WHERE code=? AND expires>?', hash(body.pairingCode), this.now());
       if (!pair) deny('invalid_pair', 401);
       await this.authorize(pair.device);
-    } else if (path === '/v1/events' && method === 'POST') {
-      if (!secret(auth)) deny('unauthorized', 401);
-      const host = this.get('SELECT device FROM hosts WHERE key=? AND active=1', hash(auth));
-      if (!host) deny('unauthorized', 401);
-      // Queue acceptance is not delivery authorization. Keep the host hook fast;
-      // dispatch ALWAYS queries Apple before APNs and fails closed on refund.
-      const entitlement = this.get('SELECT binding FROM entitlements WHERE device=?', host.device);
-      if (!entitlement) deny('pro_required');
-      if (isFree(JSON.parse(entitlement.binding))) {
-        if (!this.freeTier) deny('pro_required');
-        const recent = this.get('SELECT count(*) n FROM events WHERE device=? AND created>?', host.device, this.now() - 60000).n;
-        if (recent >= FREE_EVENTS_PER_MINUTE) deny('rate_limit', 429);
-      }
     }
     return super.handle(method, path, auth, body);
   }

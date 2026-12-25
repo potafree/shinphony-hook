@@ -2,6 +2,7 @@
 // Clients authenticate messages with a secret NEVER sent to this service.
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Buffer } from 'node:buffer';
+import { rateLimitError } from './rate-limit.mjs';
 
 const token = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{22}$/.test(value);
@@ -30,7 +31,9 @@ export function handleSshPairing(relay, method, path, auth, body) {
       if (!equal(existing.host_hash, body.hostHash) || !equal(existing.phone_hash, body.phoneHash) || existing.mode !== body.mode) fail(409, 'ssh_pair_exists');
       return { schema: 1, id: body.id, expires: existing.expires };
     }
-    if (relay.get('SELECT count(*) n FROM ssh_pair_sessions').n >= 1000 || relay.get('SELECT count(*) n FROM ssh_pair_sessions WHERE created>?', now - 60000).n >= 120) fail(429, 'ssh_pair_capacity');
+    if (relay.get('SELECT count(*) n FROM ssh_pair_sessions').n >= 1000) throw rateLimitError('ssh_pair_capacity');
+    const recent = relay.get('SELECT created FROM ssh_pair_sessions WHERE created>? ORDER BY created DESC LIMIT 1 OFFSET 119', now - 60000);
+    if (recent) throw rateLimitError('ssh_pair_capacity', { now, resetsAt: recent.created + 60000 });
     const expires = now + 300000;
     relay.run(`INSERT INTO ssh_pair_sessions
       (id,host_hash,phone_hash,mode,created,expires,hello,key_request,receipt,acknowledgement)

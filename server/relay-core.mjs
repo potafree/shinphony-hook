@@ -1,6 +1,7 @@
 // Relay logic shared by the Node server (relay.mjs) and the Cloudflare Worker
 // (worker/). No filesystem, HTTP server or SQLite driver here.
 import { createHash, randomBytes } from 'node:crypto';
+import { rateLimitError } from './rate-limit.mjs';
 import { createSshPairingTable, handleSshPairing } from './ssh-pairing.mjs';
 import { BUNDLES, DEFAULT_BUNDLE, notificationRequest, providerToken } from './apns-core.mjs';
 import { taskContext } from './task-context.mjs';
@@ -13,10 +14,11 @@ const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.te
 const validToken = value => typeof value === 'string' && /^[a-f0-9]{64,512}$/i.test(value) && value.length % 2 === 0;
 // `reason` is optional and only names the field that failed (trace-v1.md); a
 // client that predates it reads `error` alone.
-const fail = (status, code, reason) => { throw Object.assign(new Error(code), { status, code, ...(reason ? { reason } : {}) }); };
+const fail = (status, code, reason) => { if (status === 429) throw rateLimitError(code); throw Object.assign(new Error(code), { status, code, ...(reason ? { reason } : {}) }); };
 // A sealed inventory blob: shape only, never opened. Same envelope the Hook
 // produces for private notifications (X25519 + ChaCha20-Poly1305, base64url).
 const inventoryBlobLimit = 24576;
+const dayMs = 86_400_000;
 const validEnvelope = value => !!value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === 4 && value.v === 1 &&
   typeof value.epk === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.epk) &&
@@ -36,7 +38,8 @@ export class Relay {
   // `log(event, fields)`: optional; reason codes only (auto-start decisions).
   // `spikeTopic`: whether the second app bundle (BUNDLES[1]) may register and
   // receive pushes. Off: its registrations are refused and nothing is sent.
-  constructor({ db, now = Date.now, deliver, environment = 'sandbox', log, spikeTopic = true }) {
+  constructor({ db, now = Date.now, deliver, environment = 'sandbox', log, spikeTopic = true,
+    freeDailyLimit = 50, freeHourlyLimit = 60, freeMinuteLimit = 10, freeInventoryMinIntervalMs = 60_000 }) {
     if (!['sandbox', 'production'].includes(environment)) throw new Error('Invalid environment');
     if (!db) throw new Error('Database adapter required');
     this.now = now;
@@ -45,6 +48,10 @@ export class Relay {
     this.environment = environment;
     this.spikeTopic = spikeTopic !== false;
     this.db = db;
+    this.freeDailyLimit = freeDailyLimit;
+    this.freeHourlyLimit = freeHourlyLimit;
+    this.freeMinuteLimit = freeMinuteLimit;
+    this.freeInventoryMinIntervalMs = freeInventoryMinIntervalMs;
     this.db.exec(`CREATE TABLE IF NOT EXISTS invites (key TEXT PRIMARY KEY, expires INTEGER);
       CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY, owner TEXT UNIQUE, token TEXT, active INTEGER, environment TEXT);
@@ -61,6 +68,9 @@ export class Relay {
       CREATE INDEX IF NOT EXISTS events_device_time ON events(device, created);
       CREATE INDEX IF NOT EXISTS events_created ON events(created);
       CREATE INDEX IF NOT EXISTS events_host_time ON events(host_key, created);
+      CREATE TABLE IF NOT EXISTS free_usage (
+        device TEXT PRIMARY KEY, day INTEGER NOT NULL, count INTEGER NOT NULL
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS inventories (
         host_key TEXT PRIMARY KEY, device TEXT, host TEXT, host_ref TEXT,
         received INTEGER, envelope TEXT);
@@ -74,6 +84,7 @@ export class Relay {
       this.db.exec(`ALTER TABLE devices ADD COLUMN bundle TEXT NOT NULL DEFAULT '${DEFAULT_BUNDLE}'`);
     }
     this.lastClean = -Infinity;
+    this.lastFreeUsageCleanDay = -Infinity;
     createActivityTable(this);
     createSshPairingTable(this);
   }
@@ -100,6 +111,12 @@ export class Relay {
     this.run('DELETE FROM events WHERE created < ?', now - 7200000);
     this.run('DELETE FROM inventories WHERE received <= ?', now - 86400000);
     this.run('DELETE FROM session_states WHERE updated < ?', now - RUNNING_TTL * 3);
+    const day = Math.floor(now / dayMs);
+    if (this.lastFreeUsageCleanDay !== day) {
+      if (this.db.pruneFreeUsage) this.db.pruneFreeUsage(day);
+      else this.run('DELETE FROM free_usage WHERE day < ?', day - 1);
+      this.lastFreeUsageCleanDay = day;
+    }
   }
   invite() {
     this.clean();
@@ -136,9 +153,12 @@ export class Relay {
     if (!validEnvelope(body.envelope)) fail(400, 'invalid_inventory');
     const envelope = JSON.stringify(body.envelope);
     if (envelope.length > inventoryBlobLimit) fail(400, 'inventory_too_large');
-    // One blob per ten seconds per (device, host): the Hook backs off on 429.
+    // The floor uses the accepted receipt and the host's current tier.
+    const interval = this.inventoryInterval(host);
     const previous = this.get('SELECT received FROM inventories WHERE host_key=?', hostKey);
-    if (previous && now - previous.received < 10000) fail(429, 'rate_limit');
+    if (previous && now - previous.received < interval) {
+      throw rateLimitError('rate_limit', { now, resetsAt: previous.received + interval });
+    }
     this.run(`INSERT INTO inventories (host_key, device, host, host_ref, received, envelope)
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(host_key) DO UPDATE SET device=excluded.device, host=excluded.host,
@@ -146,6 +166,37 @@ export class Relay {
     hostKey, host.device, host.host, body.hostRef, now, envelope);
     return { accepted: true };
   }
+  inventoryInterval(_host) { return 10_000; }
+  freeEvent(_host) { return false; }
+  validEventAuth(auth) { return typeof auth === 'string' && auth.length === 43; }
+
+  // The covering time indexes supply the Lth newest row directly, even when
+  // a tier change makes the existing population larger than the new limit.
+  rollingReset(column, key, now, windowMs, limit) {
+    const row = this.get(`SELECT created FROM events WHERE ${column}=? AND created>?
+      ORDER BY created DESC LIMIT 1 OFFSET ?`, key, now - windowMs, limit - 1);
+    return row ? row.created + windowMs : 0;
+  }
+
+  checkEventQuota(host, hostKey, now, free) {
+    if (free) {
+      const day = Math.floor(now / dayMs);
+      const usage = this.get('SELECT count FROM free_usage WHERE device=? AND day=?', host.device, day);
+      if (usage?.count >= this.freeDailyLimit) {
+        throw rateLimitError('free_daily_limit', { now, resetsAt: (day + 1) * dayMs });
+      }
+    }
+    const resetsAt = free ? Math.max(
+      this.rollingReset('device', host.device, now, 60_000, this.freeMinuteLimit),
+      this.rollingReset('device', host.device, now, 3_600_000, this.freeHourlyLimit),
+    ) : Math.max(
+      this.rollingReset('device', host.device, now, 60_000, 60),
+      this.rollingReset('host_key', hostKey, now, 3_600_000, 600),
+      this.rollingReset('device', host.device, now, 3_600_000, 1200),
+    );
+    if (resetsAt > now) throw rateLimitError('rate_limit', { now, resetsAt });
+  }
+
   owner(auth) {
     if (typeof auth !== 'string' || auth.length !== 43) fail(401, 'unauthorized');
     const device = this.get('SELECT * FROM devices WHERE owner = ?', hash(auth));
@@ -155,7 +206,9 @@ export class Relay {
   handle(method, path, auth, body = {}) {
     const now = this.now();
     if (method === 'GET' && path === '/health') return { ok: true };
-    this.clean();
+    // Event refusals and duplicates are read-only. Accepted events wake tick(),
+    // which runs the regular maintenance independently of admission.
+    if (method !== 'POST' || path !== '/v1/events') this.clean();
     const sshPairing = handleSshPairing(this, method, path, auth, body);
     if (sshPairing !== undefined) return sshPairing;
     if (path === '/v1/live-activity' || path === '/v1/live-activity/token' || path === '/v1/live-activity/auto') {
@@ -197,7 +250,7 @@ export class Relay {
     if (path === '/v1/device' && method === 'DELETE') {
       const device = this.owner(auth);
       this.db.transaction(() => {
-        for (const table of ['events', 'hosts', 'pairs', 'live_activities', 'session_states', 'inventories']) this.run(`DELETE FROM ${table} WHERE device=?`, device.id);
+        for (const table of ['events', 'hosts', 'pairs', 'live_activities', 'session_states', 'inventories', 'free_usage']) this.run(`DELETE FROM ${table} WHERE device=?`, device.id);
         this.run('DELETE FROM devices WHERE id=?', device.id);
       });
       return { ok: true };
@@ -249,48 +302,53 @@ export class Relay {
       return { ok: true };
     }
     if (path === '/v1/events' && method === 'POST') {
-      fields(body, ['eventId', 'status', 'context', 'e2e', 'routeE2E', 'hostRef', 'silent', 'liveLines', 'at', ...detailFields]);
-      // `at`: the event's own time (ms), optional (old Hooks send none). A time
-      // ahead of the relay's clock counts as now + AT_SKEW_MS.
-      if (body.at !== undefined && (!Number.isSafeInteger(body.at) || body.at <= 0)) fail(400, 'invalid_fields', 'fields.at');
-      let context, details, sealed;
-      try { context = taskContext(body.context); } catch (error) { fail(400, 'invalid_context', error.field); }
-      try { details = agentDetails(body); } catch (error) { fail(400, 'invalid_details', error.field); }
-      try { sealed = e2ePayload(body); } catch (error) { fail(400, error.message ?? 'invalid_e2e', error.field); }
-      if (context && context.route !== body.eventId) fail(400, 'invalid_context', 'context.route');
-      if (!validId(body.eventId) || !['completed', 'failed', 'attention'].includes(body.status)) fail(400, 'invalid_event');
-      if (sealed) {
-        // A private event: the category and the routing bit are all the relay
-        // keeps readable. Plaintext details exist only when the pairing opted in
-        // to Live Activity lines, and are used for that activity alone.
-        if (sealed.liveLines && !details) fail(400, 'invalid_details', 'details.category');
-        details = { ...(details ?? {}), visibility: sealed.silent ? 'silent' : 'banner' };
-      }
-      if (typeof auth !== 'string' || auth.length !== 43) fail(401, 'unauthorized');
-      const hostKey = hash(auth);
-      const host = this.get('SELECT h.* FROM hosts h JOIN devices d ON d.id=h.device WHERE h.key=? AND h.active=1 AND d.active=1', hostKey);
-      if (!host) fail(401, 'unauthorized');
-      const previous = this.get('SELECT status FROM events WHERE host_key=? AND event_id=?', hostKey, body.eventId);
-      if (previous) {
-        if (previous.status !== body.status) fail(409, 'event_conflict');
-        return { accepted: true, duplicate: true };
-      }
-      // Moshi Pro: 60 agent events per minute, shared by the hosts of one device;
-      // an hourly cap bounds a host that stays at that rate.
-      if (this.get('SELECT count(*) n FROM events WHERE device=? AND created>?', host.device, now - 60000).n >= 60 ||
-          this.get('SELECT count(*) n FROM events WHERE host_key=? AND created>?', hostKey, now - 3600000).n >= 600 ||
-          this.get('SELECT count(*) n FROM events WHERE device=? AND created>?', host.device, now - 3600000).n >= 1200) fail(429, 'rate_limit');
-      if (this.get("SELECT count(*) n FROM events WHERE state='queued'").n >= 10000) fail(503, 'capacity');
-      this.run("INSERT INTO events (host_key,event_id,device,host,status,created,expires,due,attempts,state,context_json,details_json,e2e_json,route_json,host_ref,live_lines) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, ?, ?, ?)", hostKey, body.eventId, host.device, host.host, body.status, now, now + 300000, now, context ? JSON.stringify(context) : null, details ? JSON.stringify(details) : null, sealed ? JSON.stringify(sealed.e2e) : null, sealed?.route ? JSON.stringify(sealed.route) : null, sealed ? sealed.hostRef : null, sealed?.liveLines ? 1 : 0);
-      if (sealed) {
-        // One hostRef per pairing, learnt from the events it seals.
-        this.run('UPDATE hosts SET host_ref=?, live_lines=? WHERE device=? AND host=?', sealed.hostRef, sealed.liveLines ? 1 : 0, host.device, host.host);
-      }
-      const at = body.at === undefined ? undefined : Math.min(body.at, now + AT_SKEW_MS);
-      const live = showOnActivity(this, host.device, host.host, body.eventId, details, at);
-      recordSession(this, host.device, host.host, details, body.status, now, at);
-      maybeAutoStart(this, host.device, host.host, now, { category: details?.category, status: body.status });
-      return { accepted: true, duplicate: false, ...(live ? { live } : {}) };
+      return this.db.transaction(() => {
+        fields(body, ['eventId', 'status', 'context', 'e2e', 'routeE2E', 'hostRef', 'silent', 'liveLines', 'at', ...detailFields]);
+        // `at`: the event's own time (ms), optional (old Hooks send none). A time
+        // ahead of the relay's clock counts as now + AT_SKEW_MS.
+        if (body.at !== undefined && (!Number.isSafeInteger(body.at) || body.at <= 0)) fail(400, 'invalid_fields', 'fields.at');
+        let context, details, sealed;
+        try { context = taskContext(body.context); } catch (error) { fail(400, 'invalid_context', error.field); }
+        try { details = agentDetails(body); } catch (error) { fail(400, 'invalid_details', error.field); }
+        try { sealed = e2ePayload(body); } catch (error) { fail(400, error.message ?? 'invalid_e2e', error.field); }
+        if (context && context.route !== body.eventId) fail(400, 'invalid_context', 'context.route');
+        if (!validId(body.eventId) || !['completed', 'failed', 'attention'].includes(body.status)) fail(400, 'invalid_event');
+        if (sealed) {
+          // A private event: the category and the routing bit are all the relay
+          // keeps readable. Plaintext details exist only when the pairing opted in
+          // to Live Activity lines, and are used for that activity alone.
+          if (sealed.liveLines && !details) fail(400, 'invalid_details', 'details.category');
+          details = { ...(details ?? {}), visibility: sealed.silent ? 'silent' : 'banner' };
+        }
+        if (!this.validEventAuth(auth)) fail(401, 'unauthorized');
+        const hostKey = hash(auth);
+        const host = this.get('SELECT h.* FROM hosts h JOIN devices d ON d.id=h.device WHERE h.key=? AND h.active=1 AND d.active=1', hostKey);
+        if (!host) fail(401, 'unauthorized');
+        const free = this.freeEvent(host);
+        const previous = this.get('SELECT status FROM events WHERE host_key=? AND event_id=?', hostKey, body.eventId);
+        if (previous) {
+          if (previous.status !== body.status) fail(409, 'event_conflict');
+          return { accepted: true, duplicate: true };
+        }
+        this.checkEventQuota(host, hostKey, now, free);
+        if (this.get("SELECT count(*) n FROM events WHERE state='queued'").n >= 10000) fail(503, 'capacity');
+        if (free) {
+          this.run(`INSERT INTO free_usage (device, day, count) VALUES (?, ?, 1)
+            ON CONFLICT(device) DO UPDATE SET
+            count=CASE WHEN free_usage.day=excluded.day THEN free_usage.count+1 ELSE 1 END,
+            day=excluded.day`, host.device, Math.floor(now / dayMs));
+        }
+        this.run("INSERT INTO events (host_key,event_id,device,host,status,created,expires,due,attempts,state,context_json,details_json,e2e_json,route_json,host_ref,live_lines) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, ?, ?, ?)", hostKey, body.eventId, host.device, host.host, body.status, now, now + 300000, now, context ? JSON.stringify(context) : null, details ? JSON.stringify(details) : null, sealed ? JSON.stringify(sealed.e2e) : null, sealed?.route ? JSON.stringify(sealed.route) : null, sealed ? sealed.hostRef : null, sealed?.liveLines ? 1 : 0);
+        if (sealed && (host.host_ref !== sealed.hostRef || host.live_lines !== (sealed.liveLines ? 1 : 0))) {
+          // One hostRef per pairing, learnt from the events it seals.
+          this.run('UPDATE hosts SET host_ref=?, live_lines=? WHERE device=? AND host=?', sealed.hostRef, sealed.liveLines ? 1 : 0, host.device, host.host);
+        }
+        const at = body.at === undefined ? undefined : Math.min(body.at, now + AT_SKEW_MS);
+        const live = showOnActivity(this, host.device, host.host, body.eventId, details, at);
+        recordSession(this, host.device, host.host, details, body.status, now, at);
+        maybeAutoStart(this, host.device, host.host, now, { category: details?.category, status: body.status });
+        return { accepted: true, duplicate: false, ...(live ? { live } : {}) };
+      });
     }
     fail(404, 'not_found');
   }
@@ -299,20 +357,30 @@ export class Relay {
     this.busy = true;
     try {
       this.clean();
-      this.run("UPDATE events SET state='expired', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE state='queued' AND expires<=?", this.now());
-      this.run("UPDATE events SET state='failed', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE state='queued' AND attempts>=3");
-      const event = this.get("SELECT * FROM events WHERE state='queued' AND due<=? ORDER BY due LIMIT 1", this.now());
-      if (!event) return false;
-      const device = this.get('SELECT d.* FROM devices d JOIN hosts h ON d.id=h.device WHERE h.key=? AND h.active=1 AND d.active=1', event.host_key);
-      if (!device) {
-        this.run("UPDATE events SET state='revoked', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE host_key=? AND event_id=?", event.host_key, event.event_id);
-        return true;
+      let event, device;
+      const now = this.now();
+      // Skip a bounded batch of dead due rows before doing any network work.
+      for (let skipped = 0; skipped < 10; skipped++) {
+        event = this.get("SELECT * FROM events WHERE state='queued' AND due<=? ORDER BY due LIMIT 1", now);
+        if (!event) return skipped > 0;
+        let state, reason;
+        if (event.expires <= now) state = 'expired';
+        else if (event.attempts >= 3) state = 'failed';
+        else {
+          device = this.get('SELECT d.* FROM devices d JOIN hosts h ON d.id=h.device WHERE h.key=? AND h.active=1 AND d.active=1', event.host_key);
+          if (!device) state = 'revoked';
+          else if (!this.bundleEnabled(device.bundle)) {
+            state = 'failed';
+            reason = 'TopicDisabled';
+          }
+        }
+        if (!state) break;
+        this.run(`UPDATE events SET state=?, apns_reason=?, context_json=NULL, details_json=NULL,
+          start_json=NULL, e2e_json=NULL, route_json=NULL WHERE host_key=? AND event_id=? AND state='queued'`,
+        state, reason ?? event.apns_reason, event.host_key, event.event_id);
+        event = null;
       }
-      if (!this.bundleEnabled(device.bundle)) {
-        // Its topic is switched off: nothing goes to APNs for this device.
-        this.run("UPDATE events SET state='failed', apns_reason='TopicDisabled', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE host_key=? AND event_id=?", event.host_key, event.event_id);
-        return true;
-      }
+      if (!event) return true;
       // ActivityKit timestamps have second precision. Keep successive updates
       // ordered without inventing future timestamps or running an idle poll.
       const previousActivity = this.get(`SELECT last_timestamp FROM live_activities
@@ -345,10 +413,12 @@ export class Relay {
         this.run('UPDATE devices SET active=0 WHERE id=? AND token=?', device.id, device.token);
       }
       const state = result.accepted ? 'accepted' : result.retryable && attempts < 3 && this.now() < event.expires ? 'queued' : 'failed';
-      this.run("UPDATE events SET state=?, due=?, apns_status=?, apns_reason=? WHERE host_key=? AND event_id=? AND state='queued'", state,
+      const erase = state === 'queued' ? '' :
+        ', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL';
+      this.run(`UPDATE events SET state=?, due=?, apns_status=?, apns_reason=?${erase}
+        WHERE host_key=? AND event_id=? AND state='queued'`, state,
         this.now() + 15000 * 2 ** attempts, Number.isInteger(result.status) ? result.status : null,
         /^[A-Za-z]{1,80}$/.test(result.reason ?? '') ? result.reason : null, event.host_key, event.event_id);
-      if (state !== 'queued') this.run('UPDATE events SET context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL WHERE host_key=? AND event_id=?', event.host_key, event.event_id);
       return true;
     } finally { this.busy = false; }
   }

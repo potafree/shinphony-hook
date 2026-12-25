@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { sendNotification } from './apns.mjs';
 import { Relay as CoreRelay, apnsDelivery as coreDelivery } from './relay-core.mjs';
 import { bodyLimit } from './body-limits.mjs';
+import { rateLimitError, rateLimitData, rateLimitHeaders } from './rate-limit.mjs';
 
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 
@@ -41,14 +42,19 @@ export function apnsDelivery(config, send = sendNotification, now = Date.now) {
 export function httpServer(relay, onQueued = () => {}) {
   let window = 0, requests = 0;
   return createServer({ requestTimeout: 10000, headersTimeout: 10000, maxHeaderSize: 8192 }, async (req, res) => {
-    const reply = (code, data) => {
-      res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Connection': 'close' });
+    const reply = (code, data, headers = {}) => {
+      res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Connection': 'close', ...headers });
       res.end(JSON.stringify(data));
     };
+    const rateLimited = error => {
+      const data = rateLimitData(error);
+      reply(429, data, rateLimitHeaders(data));
+    };
     // Global fixed-size guard; never allocate a per-attacker/IP map.
-    const minute = Math.floor(Date.now() / 60000);
+    const now = Date.now();
+    const minute = Math.floor(now / 60000);
     if (minute !== window) { window = minute; requests = 0; }
-    if (++requests > 600) { reply(429, { error: 'busy' }); req.resume(); return; }
+    if (++requests > 600) { rateLimited(rateLimitError('busy', { now, resetsAt: (minute + 1) * 60000 })); req.resume(); return; }
     let size = 0, chunks = [];
     try {
       for await (const chunk of req) {
@@ -67,7 +73,9 @@ export function httpServer(relay, onQueued = () => {}) {
       reply(req.url === '/v1/events' ? 202 : 200, result);
     } catch (error) {
       // No exception details, tokens, payloads or access logs.
-      if (!res.headersSent) reply(error.status ?? 500, { error: error.code ?? 'internal_error', ...(error.reason ? { reason: error.reason } : {}) });
+      if (res.headersSent) return;
+      if (error.status === 429) rateLimited(error);
+      else reply(error.status ?? 500, { error: error.code ?? 'internal_error', ...(error.reason ? { reason: error.reason } : {}) });
     }
   });
 }

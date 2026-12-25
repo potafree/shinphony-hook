@@ -5,6 +5,8 @@ import { DurableObject } from 'cloudflare:workers';
 import { Buffer } from 'node:buffer';
 import { Relay, apnsDelivery } from '../../server/relay-core.mjs';
 import { withPro } from '../../server/pro-relay-core.mjs';
+import { rateLimitError, rateLimitResponse } from '../../server/rate-limit.mjs';
+import { LANES } from './edge-guard.mjs';
 import { runtimePolicy } from '../../server/runtime-policy.mjs';
 import { durableDatabase } from './do-database.mjs';
 import { fetchSend, webProviderToken } from './apns-web.mjs';
@@ -14,13 +16,7 @@ import rootG3 from '../../server/certificates/AppleRootCA-G3.cer';
 const ProRelay = withPro(Relay);
 const flag = value => value === '1' || value === 'true';
 
-// The three lanes the Node server ran behind nginx (same URL prefixes).
-export const LANES = {
-  // Development lanes are invite-only; production registration is public.
-  sandbox: { prefix: '', apns: 'sandbox', iap: 'sandbox', publicRegistration: false, reviewSandbox: false },
-  testflight: { prefix: '/testflight', apns: 'production', iap: 'sandbox', publicRegistration: false, reviewSandbox: false },
-  production: { prefix: '/production', apns: 'production', iap: 'production', publicRegistration: true, reviewSandbox: true },
-};
+export { LANES };
 
 // The Apple library (via jsrsasign) draws random numbers when it loads, which a
 // Worker forbids at global scope: load it inside the object instead.
@@ -99,6 +95,8 @@ export class RelayObject extends DurableObject {
           devices: count('devices'), hosts: count('hosts'), entitlements: count('entitlements'),
           inventories: count('inventories'),
           requestsThisMinute: minute === this.window ? (this.requests ?? 0) : 0,
+          freeCappedToday: this.relay.get('SELECT count(*) n FROM free_usage WHERE day=? AND count>=?',
+            Math.floor(this.relay.now() / 86_400_000), this.relay.freeDailyLimit).n,
           queuedEvents: this.relay.get("SELECT count(*) n FROM events WHERE state='queued'").n,
           events: this.relay.db.prepare(`SELECT state, apns_status, apns_reason, count(*) n FROM events
             GROUP BY state, apns_status, apns_reason`).all(),
@@ -125,9 +123,10 @@ export class RelayObject extends DurableObject {
         return reply(200, this.import(data));
       }
       // Global fixed-size guard, as the Node server had (never a per-IP map).
-      const minute = Math.floor(Date.now() / 60000);
+      const now = Date.now();
+      const minute = Math.floor(now / 60000);
       if (minute !== this.window) { this.window = minute; this.requests = 0; }
-      if (++this.requests > 6000) return reply(429, { error: 'busy' });
+      if (++this.requests > 6000) return rateLimitResponse(rateLimitError('busy', { now, resetsAt: (minute + 1) * 60000 }));
       let body = {};
       const raw = await request.text();
       try { if (raw) body = JSON.parse(raw); } catch { return reply(400, { error: 'invalid_json' }); }
@@ -138,6 +137,7 @@ export class RelayObject extends DurableObject {
       return reply(url.pathname === '/v1/events' ? 202 : 200, result);
     } catch (error) {
       // No exception details, tokens or payloads.
+      if (error.status === 429) return rateLimitResponse(error);
       return reply(error.status ?? 500, { error: error.code ?? 'internal_error', ...(error.reason ? { reason: error.reason } : {}) });
     }
   }
