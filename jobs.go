@@ -14,11 +14,12 @@ import (
 )
 
 type setupRequest struct {
-	ID      string `json:"jobId"`
-	Agent   string `json:"agent"`
-	Profile string `json:"profile"`
-	Lane    string `json:"lane"`
-	Host    string `json:"hostId"`
+	ID        string `json:"jobId"`
+	Agent     string `json:"agent"`
+	Profile   string `json:"profile"`
+	Lane      string `json:"lane"`
+	Host      string `json:"hostId"`
+	LocalOnly bool   `json:"localOnly,omitempty"`
 }
 type setupResult struct {
 	setupRequest
@@ -28,7 +29,13 @@ type setupResult struct {
 }
 
 func (j setupRequest) valid() bool {
-	return identifier.MatchString(j.ID) && identifier.MatchString(j.Profile) && identifier.MatchString(j.Host) && (j.Agent == "auto" || j.Agent == "codex" || j.Agent == "claude" || j.Agent == "dsh" || j.Agent == "agy") && (j.Lane == "sandbox" || j.Lane == "testflight" || j.Lane == "production")
+	if !identifier.MatchString(j.ID) || !(j.Agent == "auto" || j.Agent == "codex" || j.Agent == "claude" || j.Agent == "dsh" || j.Agent == "agy") {
+		return false
+	}
+	if j.LocalOnly {
+		return j.Profile == "" && j.Lane == "" && j.Host == ""
+	}
+	return identifier.MatchString(j.Profile) && identifier.MatchString(j.Host) && (j.Lane == "sandbox" || j.Lane == "testflight" || j.Lane == "production")
 }
 func (q *queue) initJobs() error {
 	// Do not silently replay a possibly applied config transaction after a crash.
@@ -38,6 +45,7 @@ func (q *queue) initJobs() error {
 func (q *queue) job(id string) (setupResult, error) {
 	var r setupResult
 	err := q.db.QueryRow("SELECT id,agent,profile,lane,host,state,code,updated FROM setup_jobs WHERE id=?", id).Scan(&r.ID, &r.Agent, &r.Profile, &r.Lane, &r.Host, &r.State, &r.Code, &r.Updated)
+	r.LocalOnly = r.Profile == "" && r.Lane == "" && r.Host == ""
 	return r, err
 }
 func (q *queue) submit(j setupRequest) (setupResult, error) {
@@ -131,14 +139,20 @@ func jobsWorker(ctx context.Context, q *queue, manager notifier.Manager, exe str
 		case <-tick.C:
 		}
 		_, err := q.processJob(func(j setupRequest) error {
-			paired, err := manager.Paired(j.Profile, j.Lane, j.Host)
-			if err != nil {
-				return err
+			if j.LocalOnly {
+				if err := prepareDir(manager.Directory); err != nil {
+					return errors.New("credentials_directory_unavailable")
+				}
+			} else {
+				paired, err := manager.Paired(j.Profile, j.Lane, j.Host)
+				if err != nil {
+					return err
+				}
+				if !paired {
+					return errors.New("pairing_required")
+				}
 			}
-			if !paired {
-				return errors.New("pairing_required")
-			}
-			if err = configureSetupAgents(manager, j.Agent, exe); err != nil {
+			if err := configureSetupAgents(manager, j.Agent, exe); err != nil {
 				return err
 			}
 			// Installation status is queried by the App, not a task completion.
@@ -186,7 +200,7 @@ func registerSetup(mux *http.ServeMux, q *queue, manager notifier.Manager, wakeI
 		}
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		d.DisallowUnknownFields()
-		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF || !(setupRequest{"reset", "codex", p.Profile, p.Lane, p.Host}).valid() {
+		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF || !(setupRequest{ID: "reset", Agent: "codex", Profile: p.Profile, Lane: p.Lane, Host: p.Host}).valid() {
 			http.Error(w, "invalid_pairing", 400)
 			return
 		}
@@ -300,6 +314,7 @@ func registerSetup(mux *http.ServeMux, q *queue, manager notifier.Manager, wakeI
 		json.NewEncoder(w).Encode(result)
 	})
 	mux.HandleFunc("POST /v1/pair", func(w http.ResponseWriter, r *http.Request) {
+		defer q.channels.guard()()
 		q.profileMu.Lock()
 		defer q.profileMu.Unlock()
 		var p struct {
@@ -378,6 +393,10 @@ func registerSetup(mux *http.ServeMux, q *queue, manager notifier.Manager, wakeI
 			return
 		}
 		if err == nil {
+			if q.channels != nil && !q.channels.relayAllowed() {
+				http.Error(w, "relay_disabled", 409)
+				return
+			}
 			err = manager.PairInput(p.Profile, p.Lane, p.Host, p.Code, notifier.PairingSettings{E2E: settings.E2E, LiveActivityLines: &lines, Phone: p.Phone})
 		}
 		if err != nil {
@@ -392,8 +411,6 @@ func registerSetup(mux *http.ServeMux, q *queue, manager notifier.Manager, wakeI
 		json.NewEncoder(w).Encode(map[string]any{"paired": true, "deliveryVerified": false})
 	})
 	mux.HandleFunc("POST /v1/setup", func(w http.ResponseWriter, r *http.Request) {
-		q.profileMu.Lock()
-		defer q.profileMu.Unlock()
 		var j setupRequest
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		d.DisallowUnknownFields()
@@ -401,10 +418,24 @@ func registerSetup(mux *http.ServeMux, q *queue, manager notifier.Manager, wakeI
 			http.Error(w, "invalid_setup", 400)
 			return
 		}
-		paired, err := manager.Paired(j.Profile, j.Lane, j.Host)
-		if err != nil || !paired {
-			http.Error(w, "pairing_required", 409)
-			return
+		if j.LocalOnly {
+			if q.channels == nil {
+				http.Error(w, "channel_service_unavailable", 409)
+				return
+			}
+			if err := q.channels.disable(q); err != nil {
+				http.Error(w, "channel_config_unavailable", 409)
+				return
+			}
+		}
+		q.profileMu.Lock()
+		defer q.profileMu.Unlock()
+		if !j.LocalOnly {
+			paired, err := manager.Paired(j.Profile, j.Lane, j.Host)
+			if err != nil || !paired {
+				http.Error(w, "pairing_required", 409)
+				return
+			}
 		}
 		result, err := q.submit(j)
 		if err != nil {

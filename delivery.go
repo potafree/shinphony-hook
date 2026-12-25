@@ -12,9 +12,10 @@ import (
 )
 
 type result struct {
-	Code  string
-	Retry bool
-	After time.Duration
+	Code     string
+	Retry    bool
+	After    time.Duration
+	Fallback string
 	// Trace only (trace.go): never read by the outbox.
 	Trace *deliveryTrace
 }
@@ -89,6 +90,7 @@ var deliveryRelayBase = "https://notify.potafree.net"
 
 func deliver(dir string, client *http.Client) sender {
 	var send sender
+	var caps dailyCaps
 	send = func(ctx context.Context, e Event) result {
 		if !e.valid() {
 			return result{Code: "invalid_event"}
@@ -96,6 +98,14 @@ func deliver(dir string, client *http.Client) sender {
 		c, code := loadCredential(dir, e.Profile)
 		if code != "" {
 			return result{Code: code}
+		}
+		generation := credentialGeneration(c)
+		attempt, _ := ctx.Value(deliveryAttemptKey{}).(int)
+		if ctx.Value(dailyCheckedKey{}) != true {
+			if caps.blocked(e.Profile, generation, time.Now(), attempt == 0) {
+				return result{Code: "free_daily_limit_cached", Fallback: "free_daily_limit"}
+			}
+			ctx = context.WithValue(ctx, dailyCheckedKey{}, true)
 		}
 		var phonePub []byte
 		if c.E2E != nil {
@@ -189,6 +199,7 @@ func deliver(dir string, client *http.Client) sender {
 				Accepted bool `json:"accepted"`
 			}
 			if err == nil && len(data) <= 8192 && json.Unmarshal(data, &r) == nil && r.Accepted {
+				caps.note(e.Profile, generation, time.Now(), time.Time{})
 				return result{Code: "accepted", Trace: trace}
 			}
 			return result{Code: "invalid_response", Retry: true, Trace: trace}
@@ -216,6 +227,21 @@ func deliver(dir string, client *http.Client) sender {
 				return send(context.WithValue(ctx, agentDetailsKey{}, nil), e)
 			}
 		}
+		trigger := ""
+		if resp.StatusCode == 429 && err == nil && len(data) <= 8192 {
+			now := time.Now()
+			if reset := dailyReset(data, now); !reset.IsZero() {
+				caps.note(e.Profile, generation, now, reset)
+				return result{Code: "free_daily_limit", Fallback: "free_daily_limit", Trace: trace}
+			}
+			var refusal struct {
+				Error  string `json:"error"`
+				Reason string `json:"reason"`
+			}
+			if json.Unmarshal(data, &refusal) == nil && refusal.Error == "rate_limit" && refusal.Reason == "rate_limited" {
+				trigger = "rate_limited"
+			}
+		}
 		retry := resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500
 		after := time.Duration(0)
 		header := strings.TrimSpace(resp.Header.Get("Retry-After"))
@@ -224,7 +250,7 @@ func deliver(dir string, client *http.Client) sender {
 		} else if t, err := http.ParseTime(header); err == nil {
 			after = time.Until(t)
 		}
-		return result{Code: "http_" + strconv.Itoa(resp.StatusCode), Retry: retry, After: after, Trace: trace}
+		return result{Code: "http_" + strconv.Itoa(resp.StatusCode), Retry: retry, After: after, Trace: trace, Fallback: trigger}
 	}
 	return send
 }

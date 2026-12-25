@@ -87,3 +87,15 @@ Please read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE).
+### Local notification channels
+
+The Hook can send notifications directly to a webhook, Telegram, Bark, ntfy,
+Discord, Slack or Pushover. Use `shinphony-hook channel list` to inspect the
+redacted configuration and `shinphony-hook channel test NAME` to verify delivery
+from the running service. For a local-only host, `shinphony-hook setup --local-only`
+installs agent integrations without requiring an iPhone pairing and disables
+official relay notification and inventory traffic.
+
+See the [notification channels agent skill](skills/shinphony-notify-channels/SKILL.md)
+for provider configuration, routing, credential prompts, and service tests.
+The installed CLI includes the skill as `shinphony-hook channel skill`.

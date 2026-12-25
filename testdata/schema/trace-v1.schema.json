@@ -404,6 +404,7 @@
                   "rex",
                   "state_dir",
                   "update",
+                  "channel",
                   "deliver"
                 ]
               }
@@ -754,6 +755,41 @@
                 "const": "hook"
               },
               "step": {
+                "const": "channel"
+              }
+            },
+            "required": [
+              "layer",
+              "step"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "channel.sent",
+                  "channel.timeout",
+                  "channel.http_4xx",
+                  "channel.http_5xx",
+                  "channel.network_error",
+                  "channel.missing_env",
+                  "channel.blocked_host",
+                  "channel.invalid_config",
+                  "channel.invalid_response",
+                  "channel.queue_full",
+                  "channel.shutdown"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "layer": {
+                "const": "hook"
+              },
+              "step": {
                 "const": "deliver"
               }
             },
@@ -766,6 +802,9 @@
             "properties": {
               "reason": {
                 "enum": [
+                  "deliver.free_daily_limit",
+                  "deliver.free_daily_limit_cached",
+                  "deliver.relay_disabled",
                   "deliver.queued",
                   "deliver.accepted",
                   "deliver.viewing_silent",
@@ -845,6 +884,7 @@
                   "relay.unauthorized",
                   "relay.event_conflict",
                   "relay.rate_limit",
+                  "relay.free_daily_limit",
                   "relay.unavailable",
                   "relay.other"
                 ]
@@ -1860,6 +1900,56 @@
               },
               "step": {
                 "enum": [
+                  "channel"
+                ]
+              }
+            },
+            "required": [
+              "layer",
+              "step"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "type",
+                  "mode"
+                ],
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "webhook",
+                      "telegram",
+                      "bark",
+                      "ntfy",
+                      "discord",
+                      "slack",
+                      "pushover"
+                    ]
+                  },
+                  "mode": {
+                    "enum": [
+                      "always",
+                      "only",
+                      "fallback_on_429"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "layer": {
+                "const": "hook"
+              },
+              "step": {
+                "enum": [
                   "route"
                 ]
               }
@@ -2538,7 +2628,23 @@
         "update.skipped",
         "update.failed"
       ],
+      "channel": [
+        "channel.sent",
+        "channel.timeout",
+        "channel.http_4xx",
+        "channel.http_5xx",
+        "channel.network_error",
+        "channel.missing_env",
+        "channel.blocked_host",
+        "channel.invalid_config",
+        "channel.invalid_response",
+        "channel.queue_full",
+        "channel.shutdown"
+      ],
       "deliver": [
+        "deliver.free_daily_limit",
+        "deliver.free_daily_limit_cached",
+        "deliver.relay_disabled",
         "deliver.queued",
         "deliver.accepted",
         "deliver.viewing_silent",
@@ -2576,6 +2682,7 @@
         "relay.unauthorized",
         "relay.event_conflict",
         "relay.rate_limit",
+        "relay.free_daily_limit",
         "relay.unavailable",
         "relay.other"
       ]

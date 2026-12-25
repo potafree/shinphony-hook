@@ -120,13 +120,25 @@ func (q *queue) retirePairing(i item, host string, at time.Time) error {
 // attempt is one worker send of a reserved-or-not item: reserve, send, settle,
 // trace, and retire the pairing when the relay keeps refusing it.
 func (q *queue) attempt(ctx context.Context, i item, send sender, now time.Time) error {
+	if q.channels != nil {
+		q.channels.egress.RLock()
+		defer q.channels.egress.RUnlock()
+		var details eventDetails
+		json.Unmarshal([]byte(i.Payload), &details)
+		if readChannels(q.channels.dir).SuppressRelay(localChannelEvent(i.Event, &details, now)) {
+			r := result{Code: "relay_disabled"}
+			q.traceDelivery(i, r, now)
+			return q.finish(i, now.Unix(), r)
+		}
+	}
+	ctx = context.WithValue(ctx, deliveryAttemptKey{}, i.Attempts)
 	if err := q.reserve(i, now.Unix()); err != nil {
 		return err
 	}
 	call, cancel := context.WithTimeout(ctx, 5*time.Second)
 	q.profileMu.Lock()
 	var exists int
-	checkErr := q.db.QueryRow("SELECT count(*) FROM outbox WHERE profile=? AND event_id=?", i.Profile, i.ID).Scan(&exists)
+	checkErr := q.db.QueryRow("SELECT count(*) FROM outbox WHERE profile=? AND event_id=? AND state='pending'", i.Profile, i.ID).Scan(&exists)
 	r := result{Code: "pairing_reset"}
 	downgraded := false
 	if checkErr == nil && exists > 0 {
@@ -149,6 +161,13 @@ func (q *queue) attempt(ctx context.Context, i item, send sender, now time.Time)
 		}
 	}
 	q.profileMu.Unlock()
+	if r.Fallback != "" && q.channels != nil {
+		var d eventDetails
+		if payload, ok := call.Value(agentDetailsKey{}).(json.RawMessage); ok {
+			json.Unmarshal(payload, &d)
+		}
+		q.channels.route(localChannelEvent(i.Event, &d, now), r.Fallback)
+	}
 	cancel()
 	if r.Retry && r.After <= 0 {
 		r.After = time.Duration(1<<min(i.Attempts+1, 10))*time.Second + time.Duration(rand.Intn(1000))*time.Millisecond

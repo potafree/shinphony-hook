@@ -333,6 +333,9 @@ func (m Manager) Uninstall(agent string) error {
 	return errConfig
 }
 func (m Manager) Profiles() ([]string, error) {
+	if _, err := os.Lstat(m.Directory); os.IsNotExist(err) {
+		return []string{}, nil
+	}
 	if err := checkPrivate(m.Directory, true); err != nil {
 		return nil, err
 	}

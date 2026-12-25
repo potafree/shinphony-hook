@@ -71,9 +71,9 @@ func deliverTraceReason(r result) (outcome, reason string) {
 	switch r.Code {
 	case "accepted":
 		return "ok", "deliver.accepted"
-	case "actively_viewing", "pairing_reset", "relay_v1_silent_dropped", "rex_private_only":
+	case "relay_disabled", "free_daily_limit_cached", "actively_viewing", "pairing_reset", "relay_v1_silent_dropped", "rex_private_only":
 		return "skip", "deliver." + r.Code
-	case "invalid_event", "credential_unavailable", "invalid_credential", "relay_v1_e2e_unsupported", "attempts_exhausted":
+	case "free_daily_limit", "invalid_event", "credential_unavailable", "invalid_credential", "relay_v1_e2e_unsupported", "attempts_exhausted":
 		return "fail", "deliver." + r.Code
 	case "network_unavailable", "invalid_response":
 		return "retry", "deliver." + r.Code
@@ -156,6 +156,8 @@ func (q *queue) traceDelivery(i item, r result, at time.Time) {
 			switch {
 			case a.Status >= 500 || a.Status == 408:
 				why = "relay.unavailable"
+			case a.Status == 429 && r.Code == "free_daily_limit":
+				why = "relay.free_daily_limit"
 			case a.Status == 429:
 				why = "relay.rate_limit"
 			case relayRefusals[a.Error]:

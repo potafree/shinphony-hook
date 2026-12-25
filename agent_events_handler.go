@@ -125,9 +125,18 @@ func (h agentEventsHandler) process(ctx context.Context, tr *eventTrace, e agent
 		tr.add(at, "route", "skip", "route.not_requested", nil)
 	}
 	payload, _ := json.Marshal(dec.Details)
+	defer h.q.channels.guard()()
+	local, suppress := h.q.routeChannels(Event{ID: dec.ID, Status: dec.Status}, dec.Details, now)
+	if suppress {
+		tr.add(at, "deliver", "skip", "deliver.relay_disabled", map[string]any{"destinations": local})
+		return http.StatusOK, map[string]any{"queued": local > 0, "destinations": local}
+	}
 	h.q.profileMu.Lock()
 	defer h.q.profileMu.Unlock()
 	profiles, err := h.profiles()
+	if err != nil && local > 0 {
+		return http.StatusOK, map[string]any{"queued": true, "destinations": local}
+	}
 	if err != nil {
 		tr.add(at, "deliver", "fail", "deliver.pairings_unavailable", nil)
 		return 503, map[string]any{"error": "pairings_unavailable"}
@@ -138,9 +147,9 @@ func (h agentEventsHandler) process(ctx context.Context, tr *eventTrace, e agent
 			return 409, map[string]any{"error": enqueueErrorCode(err)}
 		}
 	}
-	tr.add(at, "deliver", "ok", "deliver.queued", map[string]any{"destinations": len(profiles)})
+	tr.add(at, "deliver", "ok", "deliver.queued", map[string]any{"destinations": len(profiles) + local})
 	h.wake()
-	return http.StatusOK, map[string]any{"queued": true, "destinations": len(profiles), "visibility": dec.Details.Visibility}
+	return http.StatusOK, map[string]any{"queued": true, "destinations": len(profiles) + local, "visibility": dec.Details.Visibility}
 }
 
 // droppedRouteFacts names the source fields cleanRoute emptied.

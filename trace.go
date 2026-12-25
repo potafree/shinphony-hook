@@ -72,7 +72,8 @@ var traceHookReasons = map[string][]string{
 	"rex":       {"rex.status", "rex.status_shadowed", "rex.status_repeated", "rex.status_idle", "rex.status_removed", "rex.subscribed", "rex.unavailable"},
 	"state_dir": {"state_dir.repaired"},
 	"update":    {"update.checked", "update.skipped", "update.failed"},
-	"deliver": {"deliver.queued", "deliver.accepted", "deliver.viewing_silent", "deliver.actively_viewing", "deliver.pairing_reset", "deliver.relay_v1_silent_dropped", "deliver.rex_private_only",
+	"channel":   {"channel.sent", "channel.timeout", "channel.http_4xx", "channel.http_5xx", "channel.network_error", "channel.missing_env", "channel.blocked_host", "channel.invalid_config", "channel.invalid_response", "channel.queue_full", "channel.shutdown"},
+	"deliver": {"deliver.free_daily_limit", "deliver.free_daily_limit_cached", "deliver.relay_disabled", "deliver.queued", "deliver.accepted", "deliver.viewing_silent", "deliver.actively_viewing", "deliver.pairing_reset", "deliver.relay_v1_silent_dropped", "deliver.rex_private_only",
 		"deliver.pairings_unavailable", "deliver.enqueue_failed", "deliver.invalid_event", "deliver.credential_unavailable",
 		"deliver.invalid_credential", "deliver.e2e_failed", "deliver.relay_v1_e2e_unsupported", "deliver.relay_refused",
 		"deliver.attempts_exhausted", "deliver.pairing_retired", "deliver.network_unavailable", "deliver.invalid_response", "deliver.relay_unavailable"},
@@ -81,7 +82,7 @@ var traceRelayReasons = map[string][]string{
 	"accept": {"relay.live_older_event"},
 	"refuse": {"relay.invalid_fields", "relay.invalid_context", "relay.invalid_details", "relay.invalid_e2e", "relay.e2e_too_large",
 		"relay.invalid_host_ref", "relay.invalid_event", "relay.unauthorized", "relay.event_conflict", "relay.rate_limit",
-		"relay.unavailable", "relay.other"},
+		"relay.free_daily_limit", "relay.unavailable", "relay.other"},
 }
 
 var (

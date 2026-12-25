@@ -82,6 +82,7 @@ type inventoryPublishState struct {
 // debounced rebuild, and a slow poll covers changes nothing reports (a new tmux
 // window). Quiet costs one pairing read per tick and no listings at all.
 type inventoryPublisher struct {
+	Enabled func() bool
 	Now     func() time.Time
 	Build   func(context.Context) inventory
 	Targets func() ([]inventoryTarget, error)
@@ -163,6 +164,11 @@ func (p *inventoryPublisher) run(ctx context.Context) {
 // that cannot read the pairing directory publishes to nobody rather than to a
 // guess.
 func (p *inventoryPublisher) step(ctx context.Context, now time.Time) {
+	if p.Enabled != nil && !p.Enabled() {
+		p.states = make(map[string]*inventoryPublishState)
+		p.built = false
+		return
+	}
 	targets, err := p.Targets()
 	if err != nil {
 		return
