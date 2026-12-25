@@ -5,8 +5,8 @@ import { rateLimitError } from './rate-limit.mjs';
 import { createSshPairingTable, handleSshPairing } from './ssh-pairing.mjs';
 import { BUNDLES, DEFAULT_BUNDLE, notificationRequest, providerToken } from './apns-core.mjs';
 import { taskContext } from './task-context.mjs';
-import { agentDetails, detailFields, e2ePayload } from './agent-event.mjs';
-import { AT_SKEW_MS, createActivityTable, handleActivity, liveActivityRequest, startActivityRequest, maybeAutoStart, recordSession, showOnActivity, aggregate, RUNNING_TTL } from './live-activity.mjs';
+import { agentDetails, detailFields, e2ePayload, activityCounts } from './agent-event.mjs';
+import { AT_SKEW_MS, createActivityTable, handleActivity, liveActivityRequest, startActivityRequest, maybeAutoStart, recordSession, showOnActivity, aggregate, RUNNING_TTL, scheduleActivityUpdate, lastActivityContent, rememberActivityPush } from './live-activity.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const secret = () => randomBytes(32).toString('base64url');
@@ -76,9 +76,10 @@ export class Relay {
         received INTEGER, envelope TEXT);
       CREATE INDEX IF NOT EXISTS inventories_device_time ON inventories(device, received);`);
     const columns = this.db.columns('events');
-    for (const [name, type] of [['apns_status', 'INTEGER'], ['apns_reason', 'TEXT'], ['context_json', 'TEXT'], ['details_json', 'TEXT'], ['live_only', 'INTEGER'], ['start_json', 'TEXT'], ['e2e_json', 'TEXT'], ['route_json', 'TEXT'], ['host_ref', 'TEXT'], ['live_lines', 'INTEGER']]) {
+    for (const [name, type] of [['apns_status', 'INTEGER'], ['apns_reason', 'TEXT'], ['context_json', 'TEXT'], ['details_json', 'TEXT'], ['live_only', 'INTEGER'], ['start_json', 'TEXT'], ['e2e_json', 'TEXT'], ['route_json', 'TEXT'], ['host_ref', 'TEXT'], ['live_lines', 'INTEGER'], ['counts_json', 'TEXT'], ['source_event_id', 'TEXT'], ['urgent', 'INTEGER']]) {
       if (!columns.includes(name)) this.db.exec(`ALTER TABLE events ADD COLUMN ${name} ${type}`);
     }
+    this.db.exec("CREATE INDEX IF NOT EXISTS events_live_pending ON events(device,host) WHERE state='queued' AND live_only=3");
     // The app bundle (APNs topic) per device. Rows from before keep the default.
     if (!this.db.columns('devices').includes('bundle')) {
       this.db.exec(`ALTER TABLE devices ADD COLUMN bundle TEXT NOT NULL DEFAULT '${DEFAULT_BUNDLE}'`);
@@ -170,10 +171,11 @@ export class Relay {
   freeEvent(_host) { return false; }
   validEventAuth(auth) { return typeof auth === 'string' && auth.length === 43; }
 
-  // The covering time indexes supply the Lth newest row directly, even when
-  // a tier change makes the existing population larger than the new limit.
+  // The time indexes supply the Lth newest event directly, even when a tier
+  // change makes the population larger than the new limit. A delayed activity
+  // copy belongs to an already admitted event.
   rollingReset(column, key, now, windowMs, limit) {
-    const row = this.get(`SELECT created FROM events WHERE ${column}=? AND created>?
+    const row = this.get(`SELECT created FROM events WHERE ${column}=? AND created>? AND live_only IS NOT 3
       ORDER BY created DESC LIMIT 1 OFFSET ?`, key, now - windowMs, limit - 1);
     return row ? row.created + windowMs : 0;
   }
@@ -303,11 +305,12 @@ export class Relay {
     }
     if (path === '/v1/events' && method === 'POST') {
       return this.db.transaction(() => {
-        fields(body, ['eventId', 'status', 'context', 'e2e', 'routeE2E', 'hostRef', 'silent', 'liveLines', 'at', ...detailFields]);
+        fields(body, ['eventId', 'status', 'context', 'e2e', 'routeE2E', 'hostRef', 'silent', 'liveLines', 'at', 'counts', 'totalCount', ...detailFields]);
         // `at`: the event's own time (ms), optional (old Hooks send none). A time
         // ahead of the relay's clock counts as now + AT_SKEW_MS.
         if (body.at !== undefined && (!Number.isSafeInteger(body.at) || body.at <= 0)) fail(400, 'invalid_fields', 'fields.at');
-        let context, details, sealed;
+        let context, details, sealed, numeric;
+        try { numeric = activityCounts(body); } catch (error) { fail(400, error.message, error.field); }
         try { context = taskContext(body.context); } catch (error) { fail(400, 'invalid_context', error.field); }
         try { details = agentDetails(body); } catch (error) { fail(400, 'invalid_details', error.field); }
         try { sealed = e2ePayload(body); } catch (error) { fail(400, error.message ?? 'invalid_e2e', error.field); }
@@ -319,6 +322,10 @@ export class Relay {
           // to Live Activity lines, and are used for that activity alone.
           if (sealed.liveLines && !details) fail(400, 'invalid_details', 'details.category');
           details = { ...(details ?? {}), visibility: sealed.silent ? 'silent' : 'banner' };
+          if (!sealed.liveLines) {
+            details = { category: details.category, visibility: details.visibility };
+            context = undefined;
+          }
         }
         if (!this.validEventAuth(auth)) fail(401, 'unauthorized');
         const hostKey = hash(auth);
@@ -338,14 +345,28 @@ export class Relay {
             count=CASE WHEN free_usage.day=excluded.day THEN free_usage.count+1 ELSE 1 END,
             day=excluded.day`, host.device, Math.floor(now / dayMs));
         }
-        this.run("INSERT INTO events (host_key,event_id,device,host,status,created,expires,due,attempts,state,context_json,details_json,e2e_json,route_json,host_ref,live_lines) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, ?, ?, ?)", hostKey, body.eventId, host.device, host.host, body.status, now, now + 300000, now, context ? JSON.stringify(context) : null, details ? JSON.stringify(details) : null, sealed ? JSON.stringify(sealed.e2e) : null, sealed?.route ? JSON.stringify(sealed.route) : null, sealed ? sealed.hostRef : null, sealed?.liveLines ? 1 : 0);
+        this.run("INSERT INTO events (host_key,event_id,device,host,status,created,expires,due,attempts,state,context_json,details_json,e2e_json,route_json,host_ref,live_lines,counts_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, ?, ?, ?, ?)", hostKey, body.eventId, host.device, host.host, body.status, now, now + 300000, now, context ? JSON.stringify(context) : null, details ? JSON.stringify(details) : null, sealed ? JSON.stringify(sealed.e2e) : null, sealed?.route ? JSON.stringify(sealed.route) : null, sealed ? sealed.hostRef : null, sealed?.liveLines ? 1 : 0, numeric ? JSON.stringify(numeric) : null);
         if (sealed && (host.host_ref !== sealed.hostRef || host.live_lines !== (sealed.liveLines ? 1 : 0))) {
           // One hostRef per pairing, learnt from the events it seals.
           this.run('UPDATE hosts SET host_ref=?, live_lines=? WHERE device=? AND host=?', sealed.hostRef, sealed.liveLines ? 1 : 0, host.device, host.host);
+          if (!sealed.liveLines) {
+            this.run('DELETE FROM session_states WHERE device=? AND host=?', host.device, host.host);
+            this.run('UPDATE live_activities SET last_content=NULL,last_push_at=NULL WHERE device=? AND host=?', host.device, host.host);
+          }
         }
         const at = body.at === undefined ? undefined : Math.min(body.at, now + AT_SKEW_MS);
+        const freshCounts = host.counts_at == null || (at ?? now) >= host.counts_at;
+        const countsJSON = numeric ? JSON.stringify(numeric) : null;
+        if ((numeric || host.counts_json) && freshCounts) {
+          this.run('UPDATE hosts SET counts_json=?, counts_at=? WHERE device=? AND host=?',
+            countsJSON, at ?? now, host.device, host.host);
+        }
         const live = showOnActivity(this, host.device, host.host, body.eventId, details, at);
         recordSession(this, host.device, host.host, details, body.status, now, at);
+        if (numeric && freshCounts && (live === 'took' || (live === 'kept' && countsJSON !== host.counts_json))) {
+          const event = this.get('SELECT * FROM events WHERE host_key=? AND event_id=?', hostKey, body.eventId);
+          scheduleActivityUpdate(this, event, now, live);
+        }
         maybeAutoStart(this, host.device, host.host, now, { category: details?.category, status: body.status });
         return { accepted: true, duplicate: false, ...(live ? { live } : {}) };
       });
@@ -384,7 +405,7 @@ export class Relay {
       // ActivityKit timestamps have second precision. Keep successive updates
       // ordered without inventing future timestamps or running an idle poll.
       const previousActivity = this.get(`SELECT last_timestamp FROM live_activities
-        WHERE device=? AND host=? AND latest_event_id=? AND expires>? AND token IS NOT NULL`,
+        WHERE device=? AND host=? AND COALESCE(push_event_id,latest_event_id)=? AND expires>? AND token IS NOT NULL`,
       device.id, event.host, event.event_id, this.now());
       if (previousActivity?.last_timestamp >= Math.floor(this.now() / 1000)) {
         this.run('UPDATE events SET due=? WHERE host_key=? AND event_id=?',
@@ -397,22 +418,30 @@ export class Relay {
       let result;
       const activity = () => {
         const row = this.get(`SELECT * FROM live_activities
-          WHERE device=? AND host=? AND latest_event_id=? AND expires>? AND token IS NOT NULL`,
+          WHERE device=? AND host=? AND COALESCE(push_event_id,latest_event_id)=? AND expires>? AND token IS NOT NULL`,
         device.id, event.host, event.event_id, this.now());
-        if (row) this.run('UPDATE live_activities SET last_timestamp=? WHERE device=? AND activity_id=?',
-          Math.floor(this.now() / 1000), device.id, row.activity_id);
+        if (row) {
+          event.previousItems = lastActivityContent(row)?.items ?? [];
+          this.run('UPDATE live_activities SET last_timestamp=? WHERE device=? AND activity_id=?',
+            Math.floor(this.now() / 1000), device.id, row.activity_id);
+        }
         return row;
       };
       const invalidateActivity = row => this.run('UPDATE live_activities SET token=NULL WHERE device=? AND activity_id=? AND token=?', device.id, row.activity_id, row.token);
-      event.aggregate = aggregate(this, device.id, event.host, this.now());
+      event.aggregate = event.host_ref && event.live_lines !== 1 && event.counts_json ? undefined : aggregate(this, device.id, event.host, this.now());
       const startTokenRejected = row => this.run('UPDATE devices SET start_token=NULL WHERE id=? AND start_token=?', row.id, row.start_token);
-      try { result = await this.deliver({ device, event, activity, invalidateActivity, startTokenRejected }); }
+      const activityPushed = (row, request) => rememberActivityPush(this, row, request);
+      try { result = await this.deliver({ device, event, activity, invalidateActivity, startTokenRejected, activityPushed }); }
       catch { result = { retryable: true }; } // Timeout is ambiguous; delivery is not exactly-once.
       if (result.invalidateDevice || result.reason === 'BadDeviceToken' || result.reason === 'DeviceTokenNotForTopic') {
         // A token refresh while the APNs request was in flight must remain active.
         this.run('UPDATE devices SET active=0 WHERE id=? AND token=?', device.id, device.token);
       }
       const state = result.accepted ? 'accepted' : result.retryable && attempts < 3 && this.now() < event.expires ? 'queued' : 'failed';
+      if (event.live_only === 3 && state !== 'queued') {
+        this.run('DELETE FROM events WHERE host_key=? AND event_id=? AND live_only=3', event.host_key, event.event_id);
+        return true;
+      }
       const erase = state === 'queued' ? '' :
         ', context_json=NULL, details_json=NULL, start_json=NULL, e2e_json=NULL, route_json=NULL';
       this.run(`UPDATE events SET state=?, due=?, apns_status=?, apns_reason=?${erase}
@@ -438,7 +467,7 @@ const sealedFields = (event, silent) => event.e2e_json ? {
 
 export function apnsDelivery(config, send, now = Date.now, token = providerToken) {
   let jwt, issued = 0;
-  return async ({ device, event, activity, invalidateActivity, startTokenRejected }) => {
+  return async ({ device, event, activity, invalidateActivity, startTokenRejected, activityPushed }) => {
     if (!jwt || now() - issued >= 3000000) {
       jwt = await token({ ...config, now: now() }); issued = now();
     }
@@ -468,7 +497,9 @@ export function apnsDelivery(config, send, now = Date.now, token = providerToken
     if (event.live_only) {
       // Follow-time sync: Live Activity only, never an ordinary notification.
       if (!live) return { accepted: true, status: 200 };
-      const result = await send(liveActivityRequest({ device, activity: live, event, jwt, now: now() }));
+      const request = liveActivityRequest({ device, activity: live, event, jwt, now: now() });
+      const result = await send(request);
+      if (result.accepted) activityPushed?.(live, request);
       if (result.invalidateDevice || ['BadDeviceToken', 'DeviceTokenNotForTopic'].includes(result.reason)) invalidateActivity?.(live);
       // The activity token's verdict (reason included) must not disable the device.
       return { status: result.status, accepted: true };
@@ -480,7 +511,9 @@ export function apnsDelivery(config, send, now = Date.now, token = providerToken
     let alerted = false;
     if (live) {
       try {
-        const result = await send(liveActivityRequest({ device, activity: live, event, jwt, now: now(), alert: banner }));
+        const liveRequest = liveActivityRequest({ device, activity: live, event, jwt, now: now(), alert: banner });
+        const result = await send(liveRequest);
+        if (result.accepted) activityPushed?.(live, liveRequest);
         if (result.invalidateDevice || ['BadDeviceToken', 'DeviceTokenNotForTopic'].includes(result.reason)) invalidateActivity?.(live);
         alerted = banner && result.accepted;
       } catch { /* Ordinary notification remains independent and available. */ }

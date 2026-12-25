@@ -4,7 +4,7 @@
 // are optional, so a helper without a live parent projects as it always did.
 const optional = new Set(['preview', 'parentTitle', 'space']);
 // Every agent the Hook routes (D11): the route is the same shape for all of them.
-export const routedAgents = new Set(['codex', 'claude', 'dsh', 'agy']);
+export const routedAgents = new Set(['codex', 'claude', 'dsh', 'agy', 'pi', 'omp']);
 // A refusal names the field that failed (`context.<key>`), so the Hook can
 // record why; the code stays `invalid_context` for old Hooks.
 const refuse = key => { throw Object.assign(new Error('invalid_context'), { field: `context.${key}` }); };

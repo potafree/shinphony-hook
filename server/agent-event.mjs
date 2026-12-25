@@ -3,7 +3,7 @@
 // body, plus project/agent/session labels. Never paths, commands or PIDs.
 export const categories = ['approval_required', 'question', 'task_complete', 'error',
   'session_started', 'session_ended', 'task_started', 'tool_running', 'tool_finished'];
-export const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH', agy: 'Antigravity' };
+export const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH', agy: 'Antigravity', pi: 'Pi', omp: 'OMP' };
 export const detailFields = ['category', 'agent', 'session', 'title', 'body', 'project', 'visibility'];
 
 const unsafe = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f‪-‮⁦-⁩]/u;
@@ -70,3 +70,20 @@ export const e2ePayload = body => {
   return { e2e, hostRef: body.hostRef, silent: body.silent === true, liveLines: body.liveLines === true,
     ...(route ? { route } : {}) };
 };
+
+// Both fields describe the same bounded snapshot. Zero is meaningful when the
+// last tracked session ends. Old Hooks omit both fields.
+export function activityCounts(body) {
+  if (body.counts === undefined && body.totalCount === undefined) return undefined;
+  const keys = ['working', 'attention', 'failed', 'completed'];
+  const counts = body.counts;
+  const valid = value => Number.isSafeInteger(value) && value >= 0 && value <= 1024;
+  if (!counts || typeof counts !== 'object' || Array.isArray(counts) ||
+      Object.keys(counts).length !== keys.length || !keys.every(key => Object.hasOwn(counts, key) && valid(counts[key]))) {
+    refuse('invalid_fields', 'fields.counts');
+  }
+  if (!valid(body.totalCount) || keys.reduce((sum, key) => sum + counts[key], 0) !== body.totalCount) {
+    refuse('invalid_fields', 'fields.totalCount');
+  }
+  return { counts: Object.fromEntries(keys.map(key => [key, counts[key]])), totalCount: body.totalCount };
+}
