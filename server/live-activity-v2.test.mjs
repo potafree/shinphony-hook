@@ -165,3 +165,18 @@ test('legacy hook event without counts still generates the original content fiel
   assert.equal(state.contextJSON, '');
   assert.equal(state.category, 'task_started');
 });
+
+test('a coalesced activity copy does not consume another event admission', async t => {
+  const f = fixture(t);
+  f.relay.freeEvent = () => true;
+  f.relay.freeMinuteLimit = 3;
+  const send = (id, working) => f.send(id, { category: 'tool_running', counts: { working, attention: 0, failed: 0, completed: 0 }, totalCount: working });
+  send('first', 1);
+  await f.drain();
+  f.advance(1000);
+  send('second', 2);
+  await f.drain();
+  assert.equal(f.relay.get('SELECT count(*) n FROM events WHERE live_only=3').n, 1);
+  assert.equal(send('third', 3).accepted, true);
+  assert.throws(() => send('blocked', 4), /rate_limit/);
+});
