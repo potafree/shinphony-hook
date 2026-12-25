@@ -83,10 +83,11 @@ export async function edgePreflight(request, env) {
     if (!await allowed(env, 'RL_UNAUTH_IP', ipKey)) return rateLimitResponse({});
     return refusal(401, 'unauthorized');
   }
-  if (!await allowed(env, 'RL_IP_FLOOD', ipKey)) return rateLimitResponse({});
   if (openLimit && !await allowed(env, openLimit, ipKey)) return rateLimitResponse({});
   if (authenticated && !await allowed(env, 'RL_EVENT_TOKEN', digest(lane + '\0' + auth.slice(7)).digest('hex'))) {
     return rateLimitResponse({});
   }
+  // An already-throttled credential must not keep charging shared NAT budget.
+  if (!await allowed(env, 'RL_IP_FLOOD', ipKey)) return rateLimitResponse({});
   return target;
 }
