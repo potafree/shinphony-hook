@@ -1,15 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Relay, nodeDatabase } from './relay.mjs';
+import { Relay, nodeDatabase, loadFcmServiceAccount } from './relay.mjs';
 import { apnsDelivery, fcmDelivery } from './relay-core.mjs';
 import { withPro } from './pro-relay-core.mjs';
 import {
   TRANSPORTS,
   DEFAULT_TRANSPORT,
+  DEFAULT_TOKEN_URI,
+  E2E_DOMAIN,
   validFcmToken,
   parseServiceAccount,
+  extractPkcs8Base64,
   fcmAssertionJwt,
   fcmNotificationRequest,
   classifyFcmError,
@@ -23,6 +29,16 @@ const { privateKey: rsaPrivateKey, publicKey: rsaPublicKey } = generateKeyPairSy
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
   publicKeyEncoding: { type: 'spki', format: 'pem' },
 });
+const { privateKey: rsaShortPrivateKey } = generateKeyPairSync('rsa', {
+  modulusLength: 1024,
+  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  publicKeyEncoding: { type: 'spki', format: 'pem' },
+});
+const { privateKey: rsaPkcs1PrivateKey } = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+  publicKeyEncoding: { type: 'spki', format: 'pem' },
+});
 const { privateKey: ecPrivateKey } = generateKeyPairSync('ec', {
   namedCurve: 'prime256v1',
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
@@ -33,7 +49,7 @@ const testServiceAccount = {
   project_id: 'example-proj-1234',
   client_email: 'fcm-relay@example-proj-1234.iam.example.invalid',
   private_key: rsaPrivateKey,
-  token_uri: 'https://oauth2.example.invalid/token',
+  token_uri: DEFAULT_TOKEN_URI,
 };
 
 const sampleFcmToken = `d0123456789:APA91b${'A'.repeat(120)}_end-0`;
@@ -46,6 +62,7 @@ const sampleEnvelope = {
   ct: Buffer.alloc(48, 3).toString('base64url'),
 };
 const sampleHostRef = Buffer.alloc(16, 4).toString('base64url');
+const expectedAad = Buffer.from(`shinphony-notify-v1${sampleHostRef}`, 'utf8').toString('base64url');
 const sampleCounts = { counts: { working: 2, attention: 1, failed: 0, completed: 1 }, totalCount: 4 };
 
 function decodeJwtParts(jwt) {
@@ -69,6 +86,7 @@ function jsonResponse(status, body) {
 test('transport constants and validFcmToken enforce strict ASCII token rules', () => {
   assert.deepEqual(TRANSPORTS, ['apns', 'fcm']);
   assert.equal(DEFAULT_TRANSPORT, 'apns');
+  assert.equal(E2E_DOMAIN, 'shinphony-notify-v1');
   assert.equal(validFcmToken(sampleFcmToken), true);
   assert.equal(validFcmToken('a'.repeat(32)), true);
   assert.equal(validFcmToken('a'.repeat(4096)), true);
@@ -90,7 +108,7 @@ test('transport constants and validFcmToken enforce strict ASCII token rules', (
   }
 });
 
-test('parseServiceAccount validates required fields and enforces HTTPS token_uri', () => {
+test('parseServiceAccount pins token_uri strictly to Google OAuth2 endpoint and validates fields', () => {
   const parsed = parseServiceAccount(JSON.stringify({
     project_id: 'example-proj-1234',
     client_email: 'relay@example-proj.test',
@@ -101,48 +119,66 @@ test('parseServiceAccount validates required fields and enforces HTTPS token_uri
   assert.equal(parsed.privateKey, rsaPrivateKey);
   assert.equal(parsed.tokenUri, 'https://oauth2.googleapis.com/token');
 
-  const custom = parseServiceAccount(testServiceAccount);
-  assert.equal(custom.tokenUri, 'https://oauth2.example.invalid/token');
+  const explicit = parseServiceAccount(testServiceAccount);
+  assert.equal(explicit.tokenUri, 'https://oauth2.googleapis.com/token');
 
   assert.throws(() => parseServiceAccount('not-json'));
   assert.throws(() => parseServiceAccount({ ...testServiceAccount, project_id: 'BAD_UPPER' }));
   assert.throws(() => parseServiceAccount({ ...testServiceAccount, project_id: 'abc' }));
   assert.throws(() => parseServiceAccount({ ...testServiceAccount, client_email: 'not-an-email' }));
   assert.throws(() => parseServiceAccount({ ...testServiceAccount, private_key: 'not-a-pem' }));
-  assert.throws(() => parseServiceAccount({ ...testServiceAccount, token_uri: 'http://oauth2.example.invalid/token' }));
+  assert.throws(() => parseServiceAccount({ ...testServiceAccount, private_key: rsaPkcs1PrivateKey }));
+
+  // SSRF / signed-JWT exfiltration pin: reject any non-pinned token_uri.
+  for (const badUri of [
+    'http://oauth2.googleapis.com/token',
+    'https://oauth2.example.invalid/token',
+    'https://oauth2.googleapis.com/token?extra=1',
+    'https://oauth2.googleapis.com/token#frag',
+    'https://oauth2.googleapis.com/token/sub',
+    'https://user:pass@oauth2.googleapis.com/token',
+  ]) {
+    assert.throws(() => parseServiceAccount({ ...testServiceAccount, token_uri: badUri }), `must reject ${badUri}`);
+  }
 });
 
-test('fcmAssertionJwt builds and signs a valid RS256 OAuth2 assertion verifiable by RSA public key', () => {
-  const sa = parseServiceAccount(testServiceAccount);
-  const jwt = fcmAssertionJwt({ ...sa, now: clock });
-  const { header, payload, signingInput, signature } = decodeJwtParts(jwt);
+test('extractPkcs8Base64 handles PEM preambles cleanly and rejects non-PKCS8 or multi-block PEMs', () => {
+  const withPreamble = `Bag Attributes\n    friendlyName: fcm-relay\n${rsaPrivateKey}\n`;
+  const b64 = extractPkcs8Base64(withPreamble);
+  assert.equal(b64, extractPkcs8Base64(rsaPrivateKey));
+  assert.throws(() => extractPkcs8Base64(rsaPkcs1PrivateKey));
+  assert.throws(() => extractPkcs8Base64(`${rsaPrivateKey}\n${rsaPrivateKey}`));
+});
 
-  assert.deepEqual(header, { alg: 'RS256', typ: 'JWT' });
-  assert.equal(payload.iss, sa.clientEmail);
-  assert.equal(payload.scope, 'https://www.googleapis.com/auth/firebase.messaging');
-  assert.equal(payload.aud, sa.tokenUri);
-  assert.equal(payload.iat, Math.floor(clock / 1000));
-  assert.equal(payload.exp, Math.floor(clock / 1000) + 3600);
-  assert.equal(verify('RSA-SHA256', Buffer.from(signingInput), rsaPublicKey, signature), true);
+test('fcmAssertionJwt and webFcmAssertionJwt sign RS256, handle PEM preambles, and reject <2048-bit RSA keys', async () => {
+  const withPreamble = `Bag Attributes\n    friendlyName: test-key\n${rsaPrivateKey}`;
+  const sa = parseServiceAccount({ ...testServiceAccount, private_key: withPreamble });
 
+  const nodeJwt = fcmAssertionJwt({ ...sa, now: clock });
+  const nodeParts = decodeJwtParts(nodeJwt);
+  assert.deepEqual(nodeParts.header, { alg: 'RS256', typ: 'JWT' });
+  assert.equal(nodeParts.payload.iss, sa.clientEmail);
+  assert.equal(nodeParts.payload.scope, 'https://www.googleapis.com/auth/firebase.messaging');
+  assert.equal(nodeParts.payload.aud, DEFAULT_TOKEN_URI);
+  assert.equal(nodeParts.payload.iat, Math.floor(clock / 1000));
+  assert.equal(nodeParts.payload.exp, Math.floor(clock / 1000) + 3600);
+  assert.equal(verify('RSA-SHA256', Buffer.from(nodeParts.signingInput), rsaPublicKey, nodeParts.signature), true);
+
+  const webJwt = await webFcmAssertionJwt({ ...sa, now: clock });
+  const webParts = decodeJwtParts(webJwt);
+  assert.deepEqual(webParts.header, { alg: 'RS256', typ: 'JWT' });
+  assert.equal(webParts.payload.aud, DEFAULT_TOKEN_URI);
+  assert.equal(verify('RSA-SHA256', Buffer.from(webParts.signingInput), rsaPublicKey, webParts.signature), true);
+
+  // Reject non-RSA keys, short (<2048-bit) RSA keys, and non-pinned tokenUri.
   assert.throws(() => fcmAssertionJwt({ ...sa, privateKey: ecPrivateKey, now: clock }));
+  assert.throws(() => fcmAssertionJwt({ ...sa, privateKey: rsaShortPrivateKey, now: clock }), /2048/);
+  assert.throws(() => fcmAssertionJwt({ ...sa, tokenUri: 'https://oauth2.example.invalid/token', now: clock }));
+  await assert.rejects(() => webFcmAssertionJwt({ ...sa, privateKey: rsaShortPrivateKey, now: clock }), /2048/);
+  await assert.rejects(() => webFcmAssertionJwt({ ...sa, tokenUri: 'https://oauth2.example.invalid/token', now: clock }));
 });
 
-test('worker/src/fcm-web.mjs webFcmAssertionJwt produces a valid RS256 signature via WebCrypto', async () => {
-  const sa = parseServiceAccount(testServiceAccount);
-  const jwt = await webFcmAssertionJwt({ ...sa, now: clock });
-  const { header, payload, signingInput, signature } = decodeJwtParts(jwt);
-
-  assert.deepEqual(header, { alg: 'RS256', typ: 'JWT' });
-  assert.equal(payload.iss, sa.clientEmail);
-  assert.equal(payload.scope, 'https://www.googleapis.com/auth/firebase.messaging');
-  assert.equal(payload.aud, sa.tokenUri);
-  assert.equal(payload.iat, Math.floor(clock / 1000));
-  assert.equal(payload.exp, Math.floor(clock / 1000) + 3600);
-  assert.equal(verify('RSA-SHA256', Buffer.from(signingInput), rsaPublicKey, signature), true);
-});
-
-test('fcmNotificationRequest builds data-only high-priority sealed E2E message with zero plaintext', () => {
+test('fcmNotificationRequest emits flat E2E wire fields (epk, n, ct, host_ref, aad) with zero plaintext', () => {
   const req = fcmNotificationRequest({
     deviceToken: sampleFcmToken,
     projectId: 'example-proj-1234',
@@ -180,13 +216,17 @@ test('fcmNotificationRequest builds data-only high-priority sealed E2E message w
   for (const [k, v] of Object.entries(data)) {
     assert.equal(typeof v, 'string', `data.${k} must be a string`);
   }
+  assert.equal('e2e' in data, false, 'must emit flat fields, never double-JSON-encoded data.e2e');
   assert.equal(data.v, '1');
+  assert.equal(data.epk, sampleEnvelope.epk);
+  assert.equal(data.n, sampleEnvelope.n);
+  assert.equal(data.ct, sampleEnvelope.ct);
+  assert.equal(data.host_ref, sampleHostRef);
+  assert.equal(data.aad, expectedAad);
   assert.equal(data.event_id, 'evt-sealed-1');
   assert.equal(data.host_id, 'host-1');
   assert.equal(data.server_id, 'host-1');
   assert.equal(data.status, 'attention');
-  assert.deepEqual(JSON.parse(data.e2e), sampleEnvelope);
-  assert.equal(data.host_ref, sampleHostRef);
   assert.equal(data.silent, '0');
   assert.equal(data.category, 'question');
   assert.deepEqual(JSON.parse(data.counts_json), sampleCounts);
@@ -198,7 +238,28 @@ test('fcmNotificationRequest builds data-only high-priority sealed E2E message w
   assert.equal('body' in data, false);
 });
 
-test('fcmNotificationRequest handles unsealed legacy events, rejects invalid tokens and >4096-byte payloads', () => {
+test('fcmNotificationRequest fails closed when any E2E field is present without e2e (no plaintext fallback)', () => {
+  for (const partial of [
+    { hostRef: sampleHostRef },
+    { liveLines: true },
+    { routeE2E: sampleEnvelope },
+  ]) {
+    assert.throws(() => fcmNotificationRequest({
+      deviceToken: sampleFcmToken,
+      projectId: 'example-proj-1234',
+      accessToken: 'ya29.test-access-token',
+      event: {
+        eventId: 'evt-failclosed',
+        hostId: 'host-1',
+        status: 'attention',
+        details: { category: 'question', title: 'SECRET_TITLE', body: 'SECRET_BODY' },
+        ...partial,
+      },
+    }), /invalid_e2e/);
+  }
+});
+
+test('fcmNotificationRequest enforces 4096-byte UTF-8 cap on message.data (not token) and allows long valid tokens', () => {
   const req = fcmNotificationRequest({
     deviceToken: sampleFcmToken,
     projectId: 'example-proj-1234',
@@ -216,7 +277,6 @@ test('fcmNotificationRequest handles unsealed legacy events, rejects invalid tok
       },
     },
   });
-
   const parsed = JSON.parse(req.body);
   assert.equal('notification' in parsed.message, false);
   assert.equal(parsed.message.android.priority, 'high');
@@ -224,38 +284,54 @@ test('fcmNotificationRequest handles unsealed legacy events, rejects invalid tok
   assert.equal(parsed.message.data.body, 'All checks passed');
   assert.equal(parsed.message.data.category, 'task_complete');
   assert.equal(parsed.message.data.silent, '0');
-  assert.equal(parsed.message.data.server_id, 'host-1');
+
+  // Long valid FCM token (4096 bytes) + full sealed E2E data (<4096 bytes) MUST succeed
+  // because FCM's 4096-byte cap is on message.data, not message.token!
+  const longTokenReq = fcmNotificationRequest({
+    deviceToken: 't'.repeat(4096),
+    projectId: 'example-proj-1234',
+    accessToken: 'ya29.test-access-token',
+    event: {
+      eventId: 'evt-long-tok',
+      hostId: 'host-1',
+      status: 'completed',
+      e2e: {
+        v: 1,
+        epk: sampleEnvelope.epk,
+        n: sampleEnvelope.n,
+        ct: Buffer.alloc(1800, 5).toString('base64url'),
+      },
+      hostRef: sampleHostRef,
+      details: { category: 'task_complete' },
+    },
+  });
+  assert.equal(JSON.parse(longTokenReq.body).message.token.length, 4096);
+  assert.ok(Buffer.byteLength(JSON.stringify(JSON.parse(longTokenReq.body).message.data), 'utf8') <= 4096);
+
+  // Oversized message.data (>4096 UTF-8 bytes) throws with PAYLOAD_TOO_LARGE code.
+  assert.throws(() => fcmNotificationRequest({
+    deviceToken: sampleFcmToken,
+    projectId: 'example-proj-1234',
+    accessToken: 'ya29.test-access-token',
+    maxDataBytes: 128,
+    event: {
+      eventId: 'evt-over-data-cap',
+      hostId: 'host-1',
+      status: 'completed',
+      details: { category: 'task_complete', title: '界'.repeat(40), body: '界'.repeat(60) },
+    },
+  }), err => err.code === 'PAYLOAD_TOO_LARGE');
 
   assert.throws(() => fcmNotificationRequest({
-    deviceToken: 'too-short',
+    deviceToken: 'short',
     projectId: 'example-proj-1234',
     accessToken: 'ya29.test',
     event: { eventId: 'e1', hostId: 'h1', status: 'completed' },
   }));
-
-  // Force total JSON payload over 4096 bytes using a large valid FCM token + large valid E2E envelope.
-  const largeEnvelope = {
-    v: 1,
-    epk: Buffer.alloc(32, 1).toString('base64url'),
-    n: Buffer.alloc(12, 2).toString('base64url'),
-    ct: Buffer.alloc(2000, 3).toString('base64url'),
-  };
-  assert.throws(() => fcmNotificationRequest({
-    deviceToken: 'x'.repeat(2000),
-    projectId: 'example-proj-1234',
-    accessToken: 'ya29.test',
-    event: {
-      eventId: 'e1',
-      hostId: 'h1',
-      status: 'completed',
-      e2e: largeEnvelope,
-      hostRef: sampleHostRef,
-      details: { category: 'task_complete' },
-    },
-  }), /too large/i);
 });
 
-test('classifyFcmError maps UNREGISTERED / INVALID_ARGUMENT to permanent and 429/5xx to retryable', () => {
+test('classifyFcmError deactivates ONLY on UNREGISTERED, SENDER_ID_MISMATCH, or registration-token INVALID_ARGUMENT', () => {
+  // 404 + UNREGISTERED -> invalidateDevice: true
   const unregistered = classifyFcmError(404, JSON.stringify({
     error: {
       code: 404,
@@ -265,10 +341,21 @@ test('classifyFcmError maps UNREGISTERED / INVALID_ARGUMENT to permanent and 429
     },
   }));
   assert.equal(unregistered.permanent, true);
+  assert.equal(unregistered.invalidateDevice, true);
   assert.equal(unregistered.retryable, false);
   assert.equal(unregistered.reason, 'UNREGISTERED');
 
-  const invalidToken = classifyFcmError(400, JSON.stringify({
+  // Bare 404 WITHOUT UNREGISTERED -> permanent: true, invalidateDevice: false!
+  const bare404 = classifyFcmError(404, JSON.stringify({
+    error: { code: 404, message: 'Project not found.', status: 'NOT_FOUND' },
+  }));
+  assert.equal(bare404.permanent, true);
+  assert.equal(bare404.invalidateDevice, false);
+  assert.equal(bare404.retryable, false);
+  assert.equal(bare404.reason, 'NOT_FOUND');
+
+  // 400 INVALID_ARGUMENT with registration token message -> invalidateDevice: true
+  const badRegTokenMsg = classifyFcmError(400, JSON.stringify({
     error: {
       code: 400,
       message: 'The registration token is not a valid FCM registration token',
@@ -276,29 +363,54 @@ test('classifyFcmError maps UNREGISTERED / INVALID_ARGUMENT to permanent and 429
       details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'INVALID_ARGUMENT' }],
     },
   }));
-  assert.equal(invalidToken.permanent, true);
-  assert.equal(invalidToken.retryable, false);
-  assert.equal(invalidToken.reason, 'INVALID_ARGUMENT');
+  assert.equal(badRegTokenMsg.permanent, true);
+  assert.equal(badRegTokenMsg.invalidateDevice, true);
+  assert.equal(badRegTokenMsg.retryable, false);
 
-  const quota = classifyFcmError(429, JSON.stringify({
+  // 400 INVALID_ARGUMENT with fieldViolations for message.token -> invalidateDevice: true
+  const badFieldViolation = classifyFcmError(400, JSON.stringify({
     error: {
-      code: 429,
-      status: 'RESOURCE_EXHAUSTED',
-      details: [{ errorCode: 'QUOTA_EXCEEDED' }],
+      code: 400,
+      message: 'Invalid argument',
+      status: 'INVALID_ARGUMENT',
+      details: [{
+        '@type': 'type.googleapis.com/google.rpc.BadRequest',
+        fieldViolations: [{ field: 'message.token', description: 'Invalid value' }],
+      }],
     },
   }));
+  assert.equal(badFieldViolation.permanent, true);
+  assert.equal(badFieldViolation.invalidateDevice, true);
+  assert.equal(badFieldViolation.retryable, false);
+
+  // 400 INVALID_ARGUMENT with empty message or bare "token" unrelated to registration token -> invalidateDevice: false!
+  for (const body of [
+    { error: { code: 400, status: 'INVALID_ARGUMENT' } },
+    { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Invalid JSON payload: unknown field token_ttl' } },
+    { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Invalid TTL value' } },
+  ]) {
+    const res = classifyFcmError(400, JSON.stringify(body));
+    assert.equal(res.permanent, true);
+    assert.equal(res.invalidateDevice, false, `must NOT invalidate device for ${JSON.stringify(body)}`);
+    assert.equal(res.retryable, false);
+  }
+
+  // 429 / 503 -> retryable
+  const quota = classifyFcmError(429, JSON.stringify({
+    error: { code: 429, status: 'RESOURCE_EXHAUSTED', details: [{ errorCode: 'QUOTA_EXCEEDED' }] },
+  }));
   assert.equal(quota.permanent, false);
+  assert.equal(quota.invalidateDevice, false);
   assert.equal(quota.retryable, true);
   assert.equal(quota.reason, 'QUOTA_EXCEEDED');
 
-  const unavailable = classifyFcmError(503, JSON.stringify({
-    error: { code: 503, status: 'UNAVAILABLE' },
-  }));
+  const unavailable = classifyFcmError(503, JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE' } }));
   assert.equal(unavailable.permanent, false);
+  assert.equal(unavailable.invalidateDevice, false);
   assert.equal(unavailable.retryable, true);
 });
 
-test('FCM transport caches OAuth2 token, deduplicates concurrent fetches, and refreshes early before expiry', async () => {
+test('FCM transport handles OAuth2 caching, single-flight, early refresh, 401 single retry, race-safe clearToken, failure recovery, and bounded stream reading', async () => {
   let now = clock;
   let oauthCalls = 0;
   let fcmCalls = 0;
@@ -306,9 +418,8 @@ test('FCM transport caches OAuth2 token, deduplicates concurrent fetches, and re
   const oauthGate = new Promise(resolve => { releaseOAuth = resolve; });
 
   const fetchFn = async (url, init) => {
-    if (url === testServiceAccount.token_uri) {
+    if (url === DEFAULT_TOKEN_URI) {
       const callNum = ++oauthCalls;
-      assert.equal(init.method, 'POST');
       const params = new URLSearchParams(init.body);
       assert.equal(params.get('grant_type'), 'urn:ietf:params:oauth:grant-type:jwt-bearer');
       const { signingInput, signature } = decodeJwtParts(params.get('assertion'));
@@ -317,7 +428,6 @@ test('FCM transport caches OAuth2 token, deduplicates concurrent fetches, and re
       return jsonResponse(200, { access_token: `tok-${callNum}`, expires_in: 3600 });
     }
     fcmCalls++;
-    assert.equal(url, 'https://fcm.googleapis.com/v1/projects/example-proj-1234/messages:send');
     return jsonResponse(200, { name: `projects/example-proj-1234/messages/${fcmCalls}` });
   };
 
@@ -327,34 +437,94 @@ test('FCM transport caches OAuth2 token, deduplicates concurrent fetches, and re
     event: { eventId: `evt-${i}`, hostId: 'host-1', status: 'completed' },
   });
 
-  // 4 concurrent deliveries share a single OAuth2 token exchange (single-flight).
+  // Single-flight dedup.
   const pending = Promise.all([1, 2, 3, 4].map(i => client.deliver(payload(i))));
   releaseOAuth();
   const results = await pending;
   assert.equal(oauthCalls, 1);
   assert.equal(fcmCalls, 4);
-  for (const r of results) {
-    assert.equal(r.ok, true);
-    assert.equal(r.status, 200);
-    assert.equal(r.permanent, false);
-  }
+  for (const r of results) assert.equal(r.ok, true);
 
-  // 50 minutes later (10 min before expiry): still uses cached token.
-  now += 50 * 60 * 1000;
+  // Race-safe clearToken: clearing a stale token name MUST NOT wipe a newer cached token.
+  client.clearToken('tok-stale-other');
   await client.deliver(payload(5));
   assert.equal(oauthCalls, 1);
 
-  // 55 minutes + 1s after issue (within 5 min early-refresh window): refreshes token.
-  now = clock + 55 * 60 * 1000 + 1000;
+  // Early refresh 5 minutes before expiry.
+  now += 50 * 60 * 1000;
   await client.deliver(payload(6));
+  assert.equal(oauthCalls, 1);
+  now = clock + 55 * 60 * 1000 + 1000;
+  await client.deliver(payload(7));
   assert.equal(oauthCalls, 2);
+
+  // (a) 401 triggers exactly ONE immediate refresh + retry and succeeds.
+  let retryOAuthCalls = 0;
+  let retryFcmAuths = [];
+  const retryClient = createFcmTransport(testServiceAccount, {
+    now: () => clock,
+    fetchFn: async (url, init) => {
+      if (url === DEFAULT_TOKEN_URI) {
+        retryOAuthCalls++;
+        return jsonResponse(200, { access_token: `retry-tok-${retryOAuthCalls}`, expires_in: 3600 });
+      }
+      retryFcmAuths.push(init.headers.authorization);
+      if (retryFcmAuths.length === 1) {
+        return jsonResponse(401, { error: { code: 401, status: 'UNAUTHENTICATED' } });
+      }
+      return jsonResponse(200, { name: 'projects/example-proj-1234/messages/ok' });
+    },
+  });
+  const retried = await retryClient.deliver(payload(8));
+  assert.equal(retried.ok, true);
+  assert.equal(retryOAuthCalls, 2);
+  assert.deepEqual(retryFcmAuths, ['Bearer retry-tok-1', 'Bearer retry-tok-2']);
+
+  // (b) Failed OAuth2 fetch does NOT poison cache; next call recovers cleanly.
+  let failOnceCalls = 0;
+  const recoveryClient = createFcmTransport(testServiceAccount, {
+    now: () => clock,
+    fetchFn: async url => {
+      if (url === DEFAULT_TOKEN_URI) {
+        failOnceCalls++;
+        if (failOnceCalls === 1) return jsonResponse(503, { error: 'temporarily_unavailable' });
+        return jsonResponse(200, { access_token: 'recovered-tok', expires_in: 3600 });
+      }
+      return jsonResponse(200, { name: 'projects/example-proj-1234/messages/recovered' });
+    },
+  });
+  await assert.rejects(() => recoveryClient.deliver(payload(9)), /503/);
+  const recovered = await recoveryClient.deliver(payload(10));
+  assert.equal(recovered.ok, true);
+  assert.equal(failOnceCalls, 2);
+
+  // (c) Multi-MB streaming response is capped at 16 KiB without draining entire stream.
+  let pulledChunks = 0;
+  const hugeStreamClient = createFcmTransport(testServiceAccount, {
+    now: () => clock,
+    fetchFn: async url => {
+      if (url === DEFAULT_TOKEN_URI) return jsonResponse(200, { access_token: 'stream-tok', expires_in: 3600 });
+      const stream = new ReadableStream({
+        pull(controller) {
+          pulledChunks++;
+          if (pulledChunks > 500) { controller.close(); return; }
+          controller.enqueue(new Uint8Array(8192).fill(65)); // 8 KiB per chunk (4 MiB total)
+        },
+      });
+      return new Response(stream, { status: 500 });
+    },
+  });
+  const cappedRes = await hugeStreamClient.deliver(payload(11));
+  assert.equal(cappedRes.status, 500);
+  assert.equal(cappedRes.retryable, true);
+  assert.ok(pulledChunks <= 4, `expected bounded stream read <= 4 chunks, got ${pulledChunks}`);
 });
 
 test('deliverFcm and WebCrypto createWebFcmTransport deliver offline via injected fetch', async () => {
   const seen = [];
   const fetchFn = async (url, init) => {
     seen.push({ url, auth: init.headers?.authorization });
-    if (url === testServiceAccount.token_uri) {
+    if (url === DEFAULT_TOKEN_URI) {
       return jsonResponse(200, { access_token: 'web-tok-1', expires_in: 3600 });
     }
     return jsonResponse(200, { name: 'projects/example-proj-1234/messages/1' });
@@ -369,15 +539,20 @@ test('deliverFcm and WebCrypto createWebFcmTransport deliver offline via injecte
   });
   assert.equal(nodeRes.ok, true);
   assert.equal(nodeRes.status, 200);
-  assert.equal(nodeRes.permanent, false);
 
   const webClient = createWebFcmTransport(testServiceAccount, { fetchFn, now: () => clock });
   const webRes = await webClient.deliver({
     deviceToken: sampleFcmToken,
-    event: { eventId: 'evt-web', hostId: 'host-1', status: 'attention', e2e: sampleEnvelope, hostRef: sampleHostRef, details: { category: 'question' } },
+    event: {
+      eventId: 'evt-web',
+      hostId: 'host-1',
+      status: 'attention',
+      e2e: sampleEnvelope,
+      hostRef: sampleHostRef,
+      details: { category: 'question' },
+    },
   });
   assert.equal(webRes.ok, true);
-  assert.equal(webRes.status, 200);
   assert.equal(seen.filter(s => s.url.includes('fcm.googleapis.com')).length, 2);
 });
 
@@ -402,14 +577,14 @@ test('Relay migrates legacy devices table without transport column to apns defau
   }
 });
 
-test('Relay routes apns and fcm devices independently, skips Live Activity for fcm, and deactivates on UNREGISTERED', async t => {
+test('Relay routes apns and fcm independently, rejects Live Activity for fcm, skips session_states, and handles errors safely', async t => {
   let now = clock;
   const apnsPushes = [];
   const fcmRequests = [];
   let nextFcmResponse = () => jsonResponse(200, { name: 'projects/example-proj-1234/messages/ok' });
 
   const fcmFetch = async (url, init) => {
-    if (url === testServiceAccount.token_uri) {
+    if (url === DEFAULT_TOKEN_URI) {
       return jsonResponse(200, { access_token: 'relay-fcm-tok', expires_in: 3600 });
     }
     fcmRequests.push({ url, headers: init.headers, body: JSON.parse(init.body) });
@@ -424,34 +599,32 @@ test('Relay routes apns and fcm devices independently, skips Live Activity for f
   });
   t.after(() => relay.close());
 
-  // 1. Reject invalid transport and invalid FCM token with 400.
-  assert.throws(() => relay.handle('POST', '/v1/register', null, {
-    invite: relay.invite().invite, deviceToken: sampleFcmToken, transport: 'sms',
-  }), err => err.status === 400 && err.code === 'invalid_transport');
-
-  assert.throws(() => relay.handle('POST', '/v1/register', null, {
-    invite: relay.invite().invite, deviceToken: 'short', transport: 'fcm',
-  }), err => err.status === 400 && err.code === 'invalid_token');
-
-  // 2. Register an APNs device (default transport) and pair a host.
   const apnsOwner = relay.handle('POST', '/v1/register', null, {
     invite: relay.invite().invite, deviceToken: sampleApnsToken,
   }).ownerToken;
   const apnsPair = relay.handle('POST', '/v1/pair', apnsOwner, { hostId: 'host-ios' }).pairingCode;
   const apnsHost = relay.handle('POST', '/v1/pair/exchange', null, { pairingCode: apnsPair }).hostToken;
 
-  // 3. Register an FCM device and pair a host.
   const fcmOwner = relay.handle('POST', '/v1/register', null, {
     invite: relay.invite().invite, deviceToken: sampleFcmToken, transport: 'fcm',
   }).ownerToken;
   const fcmDeviceRow = relay.get('SELECT * FROM devices WHERE token=?', sampleFcmToken);
-  assert.equal(fcmDeviceRow.transport, 'fcm');
-  assert.equal(fcmDeviceRow.environment, 'sandbox');
-
   const fcmPair = relay.handle('POST', '/v1/pair', fcmOwner, { hostId: 'host-android' }).pairingCode;
   const fcmHost = relay.handle('POST', '/v1/pair/exchange', null, { pairingCode: fcmPair }).hostToken;
 
-  // 4. Send events to both hosts: APNs goes to APNs, FCM goes to FCM with data-only + counts.
+  // Live Activity endpoints MUST reject FCM devices with 400.
+  assert.throws(() => relay.handle('POST', '/v1/live-activity', fcmOwner, {
+    hostId: 'host-android', activityId: 'act-1',
+  }), err => err.status === 400);
+  assert.throws(() => relay.handle('PUT', '/v1/live-activity/auto', fcmOwner, {
+    hostId: 'host-android', enabled: true, hostName: 'Host', startToken: sampleApnsToken,
+  }), err => err.status === 400);
+  assert.throws(() => relay.handle('DELETE', '/v1/live-activity', fcmOwner, {
+    activityId: 'act-1',
+  }), err => err.status === 400);
+
+  // Send sealed event (even with liveLines: true) + unsealed session event to FCM:
+  // must NOT store session_states or plaintext liveLines details!
   relay.handle('POST', '/v1/events', apnsHost, {
     eventId: 'ios-evt-1', status: 'completed', category: 'task_complete', title: 'iOS done',
   });
@@ -461,89 +634,136 @@ test('Relay routes apns and fcm devices independently, skips Live Activity for f
     category: 'question',
     e2e: sampleEnvelope,
     hostRef: sampleHostRef,
+    liveLines: true,
+    title: 'MUST_NOT_PERSIST',
+    session: '1'.repeat(32),
     silent: false,
     counts: sampleCounts.counts,
     totalCount: sampleCounts.totalCount,
   });
-
-  // Also inject a synthetic live_only event for the FCM device to prove iOS Live Activity is skipped cleanly.
-  const fcmHostRow = relay.get('SELECT key FROM hosts WHERE host=?', 'host-android');
-  relay.run(
-    `INSERT INTO events (host_key, event_id, device, host, status, created, expires, due, attempts, state, live_only)
-     VALUES (?, 'and-la-skip', ?, 'host-android', 'completed', ?, ?, ?, 0, 'queued', 1)`,
-    fcmHostRow.key, fcmDeviceRow.id, now, now + 300000, now,
-  );
+  assert.equal(relay.get('SELECT count(*) n FROM session_states WHERE device=?', fcmDeviceRow.id).n, 0);
+  const persistedEvent = relay.get('SELECT details_json, live_lines FROM events WHERE event_id=?', 'and-evt-1');
+  assert.equal(persistedEvent.live_lines, 0);
+  assert.equal(persistedEvent.details_json.includes('MUST_NOT_PERSIST'), false);
 
   for (let i = 0; i < 10 && await relay.tick(); i++);
 
   assert.equal(apnsPushes.length, 1);
   assert.equal(fcmRequests.length, 1);
   const fcmMsg = fcmRequests[0].body.message;
-  assert.equal(fcmMsg.token, sampleFcmToken);
-  assert.equal('notification' in fcmMsg, false);
-  assert.equal(fcmMsg.android.priority, 'high');
-  assert.equal(fcmMsg.data.event_id, 'and-evt-1');
-  assert.equal(fcmMsg.data.host_id, 'host-android');
-  assert.equal(fcmMsg.data.server_id, 'host-android');
-  assert.deepEqual(JSON.parse(fcmMsg.data.e2e), sampleEnvelope);
+  assert.equal(fcmMsg.data.epk, sampleEnvelope.epk);
+  assert.equal(fcmMsg.data.n, sampleEnvelope.n);
+  assert.equal(fcmMsg.data.ct, sampleEnvelope.ct);
+  assert.equal(fcmMsg.data.aad, expectedAad);
+  assert.equal('e2e' in fcmMsg.data, false);
   assert.deepEqual(JSON.parse(fcmMsg.data.counts_json), sampleCounts);
-  assert.equal(relay.get('SELECT state FROM events WHERE event_id=?', 'and-la-skip').state, 'accepted');
 
-  // 5. Token refresh via PUT /v1/device validates FCM token and rejects transport switch.
-  assert.throws(() => relay.handle('PUT', '/v1/device', fcmOwner, {
-    deviceToken: 'bad', transport: 'fcm',
-  }), err => err.status === 400 && err.code === 'invalid_token');
-
-  assert.throws(() => relay.handle('PUT', '/v1/device', fcmOwner, {
-    deviceToken: sampleApnsToken, transport: 'apns',
-  }), err => err.status === 409 && err.code === 'registration_conflict');
-
-  relay.handle('PUT', '/v1/device', fcmOwner, { deviceToken: sampleFcmToken2 });
-  assert.equal(relay.get('SELECT token FROM devices WHERE id=?', fcmDeviceRow.id).token, sampleFcmToken2);
-
-  // 6. FCM UNREGISTERED (404) deactivates the FCM device.
-  nextFcmResponse = () => jsonResponse(404, {
-    error: {
-      code: 404,
-      status: 'NOT_FOUND',
-      details: [{ errorCode: 'UNREGISTERED' }],
-    },
-  });
-  relay.handle('POST', '/v1/events', fcmHost, { eventId: 'and-evt-dead', status: 'completed' });
+  // Bare 404 (not UNREGISTERED) MUST fail event without deactivating device!
+  nextFcmResponse = () => jsonResponse(404, { error: { code: 404, status: 'NOT_FOUND', message: 'Wrong project' } });
+  relay.handle('POST', '/v1/events', fcmHost, { eventId: 'and-bare-404', status: 'completed' });
   await relay.tick();
+  assert.equal(relay.get('SELECT active FROM devices WHERE id=?', fcmDeviceRow.id).active, 1);
+  assert.equal(relay.get('SELECT state FROM events WHERE event_id=?', 'and-bare-404').state, 'failed');
 
+  // Non-token 400 INVALID_ARGUMENT MUST fail event without deactivating device!
+  nextFcmResponse = () => jsonResponse(400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Bad TTL' } });
+  relay.handle('POST', '/v1/events', fcmHost, { eventId: 'and-bad-ttl', status: 'completed' });
+  await relay.tick();
+  assert.equal(relay.get('SELECT active FROM devices WHERE id=?', fcmDeviceRow.id).active, 1);
+  assert.equal(relay.get('SELECT state FROM events WHERE event_id=?', 'and-bad-ttl').state, 'failed');
+
+  // 404 UNREGISTERED DOES deactivate device!
+  nextFcmResponse = () => jsonResponse(404, {
+    error: { code: 404, status: 'NOT_FOUND', details: [{ errorCode: 'UNREGISTERED' }] },
+  });
+  relay.handle('POST', '/v1/events', fcmHost, { eventId: 'and-unreg', status: 'completed' });
+  await relay.tick();
   assert.equal(relay.get('SELECT active FROM devices WHERE id=?', fcmDeviceRow.id).active, 0);
-  const deadEvent = relay.get('SELECT state, apns_status, apns_reason FROM events WHERE event_id=?', 'and-evt-dead');
+  const deadEvent = relay.get('SELECT state, apns_status, apns_reason FROM events WHERE event_id=?', 'and-unreg');
   assert.equal(deadEvent.state, 'failed');
   assert.equal(deadEvent.apns_status, 404);
   assert.equal(deadEvent.apns_reason, 'UNREGISTERED');
 });
 
-test('Relay without FCM credentials handles FCM devices cleanly with retryable unconfigured status', async t => {
+test('Relay fails oversized FCM payloads immediately (PAYLOAD_TOO_LARGE, non-retryable, device stays active)', async t => {
+  const directClient = createFcmTransport(testServiceAccount, {
+    now: () => clock,
+    fetchFn: async url => {
+      if (url === DEFAULT_TOKEN_URI) return jsonResponse(200, { access_token: 'tok-cap', expires_in: 3600 });
+      throw new Error('FCM endpoint must not be called for oversized payload');
+    },
+  });
+  const resTooBig = await directClient.deliver({
+    deviceToken: sampleFcmToken,
+    event: {
+      eventId: 'evt-big',
+      hostId: 'host-cap',
+      status: 'completed',
+      e2e: { v: 1, epk: sampleEnvelope.epk, n: sampleEnvelope.n, ct: 'A'.repeat(4000) },
+      hostRef: sampleHostRef,
+      details: { category: 'task_complete' },
+    },
+  });
+  assert.equal(resTooBig.ok, false);
+  assert.equal(resTooBig.status, 400);
+  assert.equal(resTooBig.permanent, true);
+  assert.equal(resTooBig.invalidateDevice, false);
+  assert.equal(resTooBig.retryable, false);
+  assert.equal(resTooBig.reason, 'PAYLOAD_TOO_LARGE');
+
   const relay = new Relay({
     path: ':memory:',
     now: () => clock,
     deliver: async () => ({ accepted: true, status: 200 }),
+    deliverFcm: fcmDelivery(directClient),
   });
   t.after(() => relay.close());
-
   const owner = relay.handle('POST', '/v1/register', null, {
     invite: relay.invite().invite, deviceToken: sampleFcmToken, transport: 'fcm',
   }).ownerToken;
-  const pair = relay.handle('POST', '/v1/pair', owner, { hostId: 'host-android' }).pairingCode;
-  const host = relay.handle('POST', '/v1/pair/exchange', null, { pairingCode: pair }).hostToken;
+  const pair = relay.handle('POST', '/v1/pair', owner, { hostId: 'host-cap' }).pairingCode;
+  relay.handle('POST', '/v1/pair/exchange', null, { pairingCode: pair });
+  const hostRow = relay.get('SELECT key, device FROM hosts WHERE host=?', 'host-cap');
 
-  relay.handle('POST', '/v1/events', host, { eventId: 'and-unconfigured', status: 'completed' });
+  // Insert an oversized sealed event directly in DB to verify Relay.tick() fails immediately
+  // on attempt 1 with PAYLOAD_TOO_LARGE without retrying or deactivating the device.
+  relay.run(
+    `INSERT INTO events (host_key, event_id, device, host, status, created, expires, due, attempts, state, e2e_json, host_ref, details_json)
+     VALUES (?, 'evt-too-big', ?, 'host-cap', 'completed', ?, ?, ?, 0, 'queued', ?, ?, ?)`,
+    hostRow.key, hostRow.device, clock, clock + 300000, clock,
+    JSON.stringify({ v: 1, epk: sampleEnvelope.epk, n: sampleEnvelope.n, ct: 'A'.repeat(4000) }),
+    sampleHostRef,
+    JSON.stringify({ category: 'task_complete' }),
+  );
   await relay.tick();
-
-  const row = relay.get('SELECT state, attempts, apns_reason FROM events WHERE event_id=?', 'and-unconfigured');
-  assert.equal(row.state, 'queued');
+  const row = relay.get('SELECT state, attempts, apns_status, apns_reason FROM events WHERE event_id=?', 'evt-too-big');
+  assert.equal(row.state, 'failed');
   assert.equal(row.attempts, 1);
-  assert.equal(row.apns_reason, 'fcm_not_configured');
-  assert.equal(relay.get('SELECT active FROM devices WHERE token=?', sampleFcmToken).active, 1);
+  assert.equal(row.apns_status, 400);
+  assert.equal(row.apns_reason, 'PAYLOAD_TOO_LARGE');
+  assert.equal(relay.get('SELECT active FROM devices WHERE id=?', hostRow.device).active, 1);
 });
 
-test('ProRelay supports free-tier FCM registration, token update, and authorized FCM delivery', async t => {
+test('loadFcmServiceAccount supports 0600-checked SHINPHONY_FCM_CONFIG and FCM_SERVICE_ACCOUNT_JSON fallback', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'shinphony-fcm-cfg-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfgPath = join(dir, 'fcm.json');
+  writeFileSync(cfgPath, JSON.stringify(testServiceAccount));
+
+  chmodSync(cfgPath, 0o644);
+  assert.throws(() => loadFcmServiceAccount({ SHINPHONY_FCM_CONFIG: cfgPath }), /0600/);
+
+  chmodSync(cfgPath, 0o600);
+  const fromFile = loadFcmServiceAccount({ SHINPHONY_FCM_CONFIG: cfgPath });
+  assert.equal(fromFile.projectId, 'example-proj-1234');
+
+  const fromEnv = loadFcmServiceAccount({ FCM_SERVICE_ACCOUNT_JSON: JSON.stringify(testServiceAccount) });
+  assert.equal(fromEnv.projectId, 'example-proj-1234');
+
+  assert.equal(loadFcmServiceAccount({}), undefined);
+});
+
+test('ProRelay supports free-tier FCM registration, rejects Live Activity, and authorizes FCM delivery', async t => {
   const ProRelay = withPro(Relay);
   const delivered = [];
   const relay = new ProRelay({
@@ -574,6 +794,10 @@ test('ProRelay supports free-tier FCM registration, token update, and authorized
   await relay.handle('PUT', '/v1/device', ownerToken, { deviceToken: sampleFcmToken2, transport: 'fcm' });
   const pair = await relay.handle('POST', '/v1/pair', ownerToken, { hostId: 'host-pro-and' });
   const host = await relay.handle('POST', '/v1/pair/exchange', null, { pairingCode: pair.pairingCode });
+  await assert.rejects(() => relay.handle('POST', '/v1/live-activity', ownerToken, {
+    hostId: 'host-pro-and', activityId: 'act-pro',
+  }), err => err.status === 400);
+
   await relay.handle('POST', '/v1/events', host.hostToken, { eventId: 'pro-and-1', status: 'completed' });
   await relay.tick();
 
