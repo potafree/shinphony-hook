@@ -3,6 +3,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { activityTicket } from './live-activity.mjs';
 import { rateLimitError } from './rate-limit.mjs';
+import { DEFAULT_TRANSPORT, validFcmToken } from './fcm-core.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const secret = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
@@ -39,8 +40,7 @@ export const withPro = Base => class ProRelay extends Base {
         json_extract(binding, '$.originalTransactionId'),
         json_extract(binding, '$.environment'));`);
     this.run('DELETE FROM entitlements WHERE device NOT IN (SELECT id FROM devices)');
-    const deliver = this.deliver;
-    this.deliver = async input => {
+    const guardDelivery = deliver => async input => {
       await this.authorize(input.device.id);
       // Device deletion, revocation, token rotation can overtake Apple I/O.
       const current = this.get(`SELECT d.token FROM devices d JOIN hosts h ON h.device=d.id
@@ -48,6 +48,8 @@ export const withPro = Base => class ProRelay extends Base {
       if (!current || current.token !== input.device.token) return { retryable: true };
       return deliver(input);
     };
+    if (this.deliver) this.deliver = guardDelivery(this.deliver);
+    if (this.deliverFcm) this.deliverFcm = guardDelivery(this.deliverFcm);
   }
   accepts(environment) {
     return environment === this.purchaseEnvironment || (this.allowReviewSandbox && environment === 'Sandbox');
@@ -155,21 +157,37 @@ export const withPro = Base => class ProRelay extends Base {
     if (!body || typeof body !== 'object' || Array.isArray(body)) deny('invalid_fields', 400);
     if ((method === 'POST' && path === '/v1/register') || (method === 'PUT' && path === '/v1/device')) {
       const { purchaseProof, ...request } = body;
-      const allowed = method === 'POST' ? ['ownerToken', 'invite', 'deviceToken', 'bundle'] : ['deviceToken', 'bundle'];
-      if (Object.keys(request).some(key => !allowed.includes(key)) ||
-          typeof request.deviceToken !== 'string' || !/^[a-f0-9]{64,512}$/i.test(request.deviceToken) || request.deviceToken.length % 2) {
+      const allowed = method === 'POST' ? ['ownerToken', 'invite', 'deviceToken', 'bundle', 'transport'] : ['deviceToken', 'bundle', 'transport'];
+      if (Object.keys(request).some(key => !allowed.includes(key))) {
         deny('invalid_registration', 400);
       }
-      const bundle = this.bundle(request.bundle);
+      const requestedTransport = request.transport === undefined ? undefined : this.transport(request.transport);
       // Authenticate the invitation/owner BEFORE spending Apple/network work.
       let ownerDevice;
+      let transport;
       if (method === 'POST') {
+        transport = requestedTransport ?? DEFAULT_TRANSPORT;
+        if (transport === 'fcm') {
+          if (!validFcmToken(request.deviceToken)) deny('invalid_token', 400);
+        } else if (typeof request.deviceToken !== 'string' || !/^[a-f0-9]{64,512}$/i.test(request.deviceToken) || request.deviceToken.length % 2) {
+          deny('invalid_registration', 400);
+        }
         if (!secret(request.ownerToken) || (!this.publicRegistration && !secret(request.invite))) deny('invalid_registration', 400);
         const existing = this.get('SELECT id FROM devices WHERE owner=?', hash(request.ownerToken));
         if (!this.publicRegistration && !existing && !this.get('SELECT key FROM invites WHERE key=? AND expires>?', hash(request.invite), this.now())) {
           deny('invalid_invite', 401);
         }
-      } else { ownerDevice = this.owner(auth); }
+      } else {
+        ownerDevice = this.owner(auth);
+        transport = ownerDevice.transport || DEFAULT_TRANSPORT;
+        if (requestedTransport !== undefined && requestedTransport !== transport) deny('registration_conflict', 409);
+        if (transport === 'fcm') {
+          if (!validFcmToken(request.deviceToken)) deny('invalid_token', 400);
+        } else if (typeof request.deviceToken !== 'string' || !/^[a-f0-9]{64,512}$/i.test(request.deviceToken) || request.deviceToken.length % 2) {
+          deny('invalid_registration', 400);
+        }
+      }
+      const bundle = this.bundle(request.bundle);
       let binding;
       if (this.freeTier && (purchaseProof === undefined || purchaseProof === null || purchaseProof === '')) {
         binding = { tier: 'free', environment: this.purchaseEnvironment };
@@ -210,7 +228,7 @@ export const withPro = Base => class ProRelay extends Base {
             this.get("SELECT count(*) n FROM entitlements WHERE json_extract(binding, '$.environment')='Sandbox'").n >= 100) deny('capacity', 503);
         const id = randomBytes(32).toString('base64url');
         this.db.transaction(() => {
-          this.run('INSERT INTO devices (id, owner, token, active, environment, bundle) VALUES (?, ?, ?, 1, ?, ?)', id, hash(request.ownerToken), request.deviceToken, this.environment, bundle);
+          this.run('INSERT INTO devices (id, owner, token, active, environment, bundle, transport) VALUES (?, ?, ?, 1, ?, ?, ?)', id, hash(request.ownerToken), request.deviceToken, this.environment, bundle, transport);
           this.run('INSERT INTO entitlements VALUES (?,?)', id, JSON.stringify(binding));
         });
         return { ownerToken: request.ownerToken, environment: this.environment };
@@ -233,12 +251,18 @@ export const withPro = Base => class ProRelay extends Base {
     }
     // Cleanup is never gated on Pro or Apple availability.
     if (path === '/v1/live-activity' && method === 'POST') {
-      await this.authorize(this.owner(auth).id);
+      const device = this.owner(auth);
+      if ((device.transport || DEFAULT_TRANSPORT) !== 'apns') deny('unsupported_transport', 400);
+      await this.authorize(device.id);
     } else if (path === '/v1/live-activity/auto' && method === 'PUT' && (body.enabled === true || body.startToken !== undefined)) {
+      const device = this.owner(auth);
+      if ((device.transport || DEFAULT_TRANSPORT) !== 'apns') deny('unsupported_transport', 400);
       // Turning auto-start off stays available without Pro.
-      await this.authorize(this.owner(auth).id);
+      await this.authorize(device.id);
     } else if (path === '/v1/live-activity/token' && method === 'PUT') {
-      await this.authorize(activityTicket(this, auth).device);
+      const ticket = activityTicket(this, auth);
+      if ((ticket.device_transport || DEFAULT_TRANSPORT) !== 'apns') deny('unsupported_transport', 400);
+      await this.authorize(ticket.device);
       // handleActivity revalidates the scoped ticket after the Apple await.
     }
     if (path === '/v1/hosts/revoke' && method === 'POST') return super.handle(method, path, auth, body);

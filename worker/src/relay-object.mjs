@@ -3,13 +3,14 @@
 // process was; queued deliveries run from the object's alarm, not a timer.
 import { DurableObject } from 'cloudflare:workers';
 import { Buffer } from 'node:buffer';
-import { Relay, apnsDelivery } from '../../server/relay-core.mjs';
+import { Relay, apnsDelivery, fcmDelivery } from '../../server/relay-core.mjs';
 import { withPro } from '../../server/pro-relay-core.mjs';
 import { rateLimitError, rateLimitResponse } from '../../server/rate-limit.mjs';
 import { LANES } from './edge-guard.mjs';
 import { runtimePolicy } from '../../server/runtime-policy.mjs';
 import { durableDatabase } from './do-database.mjs';
 import { fetchSend, webProviderToken } from './apns-web.mjs';
+import { webFcmAssertionJwt } from './fcm-web.mjs';
 import rootG2 from '../../server/certificates/AppleRootCA-G2.cer';
 import rootG3 from '../../server/certificates/AppleRootCA-G3.cer';
 
@@ -44,6 +45,17 @@ export async function relayFor(ctx, env, laneName) {
   const production = createAppleProVerifier(verificationConfig);
   const verification = allowReviewSandbox ? new EnvironmentProVerification(production,
     createAppleProVerifier({ ...verificationConfig, environment: 'sandbox' })) : production;
+  const wrapDelivery = delivery => async input => {
+    try { return await delivery(input); }
+    catch (error) {
+      // Error class and message only (never tokens, keys or payloads).
+      console.error('delivery failed', error?.name, String(error?.message ?? '').slice(0, 120));
+      throw error;
+    }
+  };
+  const deliverFcm = env.FCM_SERVICE_ACCOUNT_JSON
+    ? wrapDelivery(fcmDelivery(env.FCM_SERVICE_ACCOUNT_JSON, { signAssertion: webFcmAssertionJwt }))
+    : undefined;
   return new ProRelay({
     db: durableDatabase(ctx.storage), environment: apns.environment, verification,
     publicRegistration, allowReviewSandbox, freeTier: flag(env.FREE_TIER),
@@ -53,14 +65,8 @@ export async function relayFor(ctx, env, laneName) {
     purchaseEnvironment: policy.purchaseEnvironment,
     // Auto-start decisions as reason codes only (never hosts, devices or tokens).
     log: (event, fields) => console.log(event, JSON.stringify(fields)),
-    deliver: (delivery => async input => {
-      try { return await delivery(input); }
-      catch (error) {
-        // Error class and message only (never tokens, keys or payloads).
-        console.error('delivery failed', error?.name, String(error?.message ?? '').slice(0, 120));
-        throw error;
-      }
-    })(apnsDelivery(apns, request => fetchSend(request), Date.now, webProviderToken)),
+    deliver: wrapDelivery(apnsDelivery(apns, request => fetchSend(request), Date.now, webProviderToken)),
+    deliverFcm,
   });
 }
 

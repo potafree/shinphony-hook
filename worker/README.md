@@ -17,6 +17,7 @@ whose SQLite holds that lane's relay. Deliveries run from the object's alarm.
 
 `APNS_TEAM_ID`; sandbox APNs key `APNS_KEY_ID`, `APNS_PRIVATE_KEY` (the .p8 text); production APNs key `APNS_PROD_KEY_ID`, `APNS_PROD_PRIVATE_KEY`; `IAP_KEY_ID`,
 `IAP_ISSUER_ID`, `IAP_PRIVATE_KEY`, `ADMIN_TOKEN` (≥ 32 characters, for invites/import).
+Optional for Android FCM HTTP v1 delivery: `FCM_SERVICE_ACCOUNT_JSON` (Google service account JSON; omit on APNs-only deployments).
 Local `wrangler dev` reads `.dev.vars` (git-ignored; throwaway keys are fine — APNs itself
 only works from a deployed Worker, which negotiates HTTP/2).
 

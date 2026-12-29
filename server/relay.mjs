@@ -6,7 +6,8 @@ import { chmodSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { sendNotification } from './apns.mjs';
-import { Relay as CoreRelay, apnsDelivery as coreDelivery } from './relay-core.mjs';
+import { parseServiceAccount } from './fcm-core.mjs';
+import { Relay as CoreRelay, apnsDelivery as coreDelivery, fcmDelivery as coreFcmDelivery } from './relay-core.mjs';
 import { bodyLimit } from './body-limits.mjs';
 import { rateLimitError, rateLimitData, rateLimitHeaders } from './rate-limit.mjs';
 
@@ -37,6 +38,23 @@ export class Relay extends CoreRelay {
 
 export function apnsDelivery(config, send = sendNotification, now = Date.now) {
   return coreDelivery(config, send, now);
+}
+
+export function fcmDelivery(serviceAccount, options) {
+  return coreFcmDelivery(serviceAccount, options);
+}
+
+// Optional FCM credentials for Node deployments: either a 0600-private file
+// (SHINPHONY_FCM_CONFIG) or inline JSON (FCM_SERVICE_ACCOUNT_JSON).
+export function loadFcmServiceAccount(env = process.env) {
+  const fcmConfigPath = env.SHINPHONY_FCM_CONFIG;
+  if (fcmConfigPath) {
+    if (statSync(fcmConfigPath).mode & 0o077) throw new Error('Credential files must be private (0600)');
+    return parseServiceAccount(readFileSync(fcmConfigPath, 'utf8'));
+  }
+  const fcmJson = env.FCM_SERVICE_ACCOUNT_JSON;
+  if (fcmJson) return parseServiceAccount(fcmJson);
+  return undefined;
 }
 
 export function httpServer(relay, onQueued = () => {}) {
@@ -117,7 +135,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   const config = JSON.parse(readFileSync(configPath, 'utf8'));
   config.privateKey = readFileSync(config.privateKeyPath);
-  const relay = new Relay({ path: db, environment: config.environment, deliver: apnsDelivery(config) });
+  const fcmServiceAccount = loadFcmServiceAccount(process.env);
+  const deliverFcm = fcmServiceAccount ? fcmDelivery(fcmServiceAccount) : undefined;
+  const relay = new Relay({ path: db, environment: config.environment, deliver: apnsDelivery(config), deliverFcm });
   if (process.argv.includes('--invite')) {
     // Explicit admin-only command, output is a one-time secret. Never log in service mode.
     process.stdout.write(JSON.stringify(relay.invite()) + '\n'); relay.close();
