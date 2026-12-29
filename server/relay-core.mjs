@@ -355,8 +355,16 @@ export class Relay {
         }
         if (!this.validEventAuth(auth)) fail(401, 'unauthorized');
         const hostKey = hash(auth);
-        const host = this.get('SELECT h.* FROM hosts h JOIN devices d ON d.id=h.device WHERE h.key=? AND h.active=1 AND d.active=1', hostKey);
+        const host = this.get('SELECT h.*, d.transport AS device_transport FROM hosts h JOIN devices d ON d.id=h.device WHERE h.key=? AND h.active=1 AND d.active=1', hostKey);
         if (!host) fail(401, 'unauthorized');
+        const isFcm = (host.device_transport || DEFAULT_TRANSPORT) === 'fcm';
+        // FCM devices do not use APNs Live Activity: never persist plaintext
+        // liveLines details or routing context for sealed FCM events.
+        if (sealed && isFcm) {
+          details = { category: details.category, visibility: details.visibility };
+          context = undefined;
+        }
+        const liveLinesFlag = sealed?.liveLines && !isFcm ? 1 : 0;
         const free = this.freeEvent(host);
         const previous = this.get('SELECT status FROM events WHERE host_key=? AND event_id=?', hostKey, body.eventId);
         if (previous) {
@@ -371,11 +379,11 @@ export class Relay {
             count=CASE WHEN free_usage.day=excluded.day THEN free_usage.count+1 ELSE 1 END,
             day=excluded.day`, host.device, Math.floor(now / dayMs));
         }
-        this.run("INSERT INTO events (host_key,event_id,device,host,status,created,expires,due,attempts,state,context_json,details_json,e2e_json,route_json,host_ref,live_lines,counts_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, ?, ?, ?, ?)", hostKey, body.eventId, host.device, host.host, body.status, now, now + 300000, now, context ? JSON.stringify(context) : null, details ? JSON.stringify(details) : null, sealed ? JSON.stringify(sealed.e2e) : null, sealed?.route ? JSON.stringify(sealed.route) : null, sealed ? sealed.hostRef : null, sealed?.liveLines ? 1 : 0, numeric ? JSON.stringify(numeric) : null);
-        if (sealed && (host.host_ref !== sealed.hostRef || host.live_lines !== (sealed.liveLines ? 1 : 0))) {
+        this.run("INSERT INTO events (host_key,event_id,device,host,status,created,expires,due,attempts,state,context_json,details_json,e2e_json,route_json,host_ref,live_lines,counts_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, ?, ?, ?, ?)", hostKey, body.eventId, host.device, host.host, body.status, now, now + 300000, now, context ? JSON.stringify(context) : null, details ? JSON.stringify(details) : null, sealed ? JSON.stringify(sealed.e2e) : null, sealed?.route && !isFcm ? JSON.stringify(sealed.route) : null, sealed ? sealed.hostRef : null, liveLinesFlag, numeric ? JSON.stringify(numeric) : null);
+        if (sealed && (host.host_ref !== sealed.hostRef || host.live_lines !== liveLinesFlag)) {
           // One hostRef per pairing, learnt from the events it seals.
-          this.run('UPDATE hosts SET host_ref=?, live_lines=? WHERE device=? AND host=?', sealed.hostRef, sealed.liveLines ? 1 : 0, host.device, host.host);
-          if (!sealed.liveLines) {
+          this.run('UPDATE hosts SET host_ref=?, live_lines=? WHERE device=? AND host=?', sealed.hostRef, liveLinesFlag, host.device, host.host);
+          if (!liveLinesFlag) {
             this.run('DELETE FROM session_states WHERE device=? AND host=?', host.device, host.host);
             this.run('UPDATE live_activities SET last_content=NULL,last_push_at=NULL WHERE device=? AND host=?', host.device, host.host);
           }
@@ -387,13 +395,16 @@ export class Relay {
           this.run('UPDATE hosts SET counts_json=?, counts_at=? WHERE device=? AND host=?',
             countsJSON, at ?? now, host.device, host.host);
         }
-        const live = showOnActivity(this, host.device, host.host, body.eventId, details, at);
-        recordSession(this, host.device, host.host, details, body.status, now, at);
-        if (numeric && freshCounts && (live === 'took' || (live === 'kept' && countsJSON !== host.counts_json))) {
-          const event = this.get('SELECT * FROM events WHERE host_key=? AND event_id=?', hostKey, body.eventId);
-          scheduleActivityUpdate(this, event, now, live);
+        let live;
+        if (!isFcm) {
+          live = showOnActivity(this, host.device, host.host, body.eventId, details, at);
+          recordSession(this, host.device, host.host, details, body.status, now, at);
+          if (numeric && freshCounts && (live === 'took' || (live === 'kept' && countsJSON !== host.counts_json))) {
+            const event = this.get('SELECT * FROM events WHERE host_key=? AND event_id=?', hostKey, body.eventId);
+            scheduleActivityUpdate(this, event, now, live);
+          }
+          maybeAutoStart(this, host.device, host.host, now, { category: details?.category, status: body.status });
         }
-        maybeAutoStart(this, host.device, host.host, now, { category: details?.category, status: body.status });
         return { accepted: true, duplicate: false, ...(live ? { live } : {}) };
       });
     }
@@ -475,7 +486,7 @@ export class Relay {
         try { result = await this.deliver({ device, event, activity, invalidateActivity, startTokenRejected, activityPushed }); }
         catch { result = { retryable: true }; } // Timeout is ambiguous; delivery is not exactly-once.
       }
-      if (result.invalidateDevice || result.permanent || result.reason === 'BadDeviceToken' || result.reason === 'DeviceTokenNotForTopic') {
+      if (result.invalidateDevice || result.reason === 'BadDeviceToken' || result.reason === 'DeviceTokenNotForTopic') {
         // A token refresh while the push request was in flight must remain active.
         this.run('UPDATE devices SET active=0 WHERE id=? AND token=?', device.id, device.token);
       }

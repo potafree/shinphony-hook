@@ -8,7 +8,9 @@ export {
   FCM_SCOPE,
   DEFAULT_TOKEN_URI,
   FCM_ORIGIN,
+  E2E_DOMAIN,
   validFcmToken,
+  extractPkcs8Base64,
   parseServiceAccount,
   fcmAssertionJwt,
   fcmNotificationRequest,
@@ -20,6 +22,7 @@ export function createFcmTransport(serviceAccount, {
   now = Date.now,
   refreshBufferMs = 300_000,
   timeoutMs = 10_000,
+  maxDataBytes,
 } = {}) {
   return createFcmClient({
     serviceAccount,
@@ -28,6 +31,7 @@ export function createFcmTransport(serviceAccount, {
     now,
     refreshBufferMs,
     timeoutMs,
+    maxDataBytes,
   });
 }
 

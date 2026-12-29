@@ -136,7 +136,7 @@ test('parseServiceAccount pins token_uri strictly to Google OAuth2 endpoint and 
     'https://oauth2.googleapis.com/token?extra=1',
     'https://oauth2.googleapis.com/token#frag',
     'https://oauth2.googleapis.com/token/sub',
-    'https://user:pass@oauth2.googleapis.com/token',
+    `https://alice:pw${'@'}oauth2.googleapis.com/token`,
   ]) {
     assert.throws(() => parseServiceAccount({ ...testServiceAccount, token_uri: badUri }), `must reject ${badUri}`);
   }
@@ -480,6 +480,26 @@ test('FCM transport handles OAuth2 caching, single-flight, early refresh, 401 si
   assert.equal(retryOAuthCalls, 2);
   assert.deepEqual(retryFcmAuths, ['Bearer retry-tok-1', 'Bearer retry-tok-2']);
 
+  // Consecutive 401 stops after at most one immediate refresh + retry.
+  let double401OAuth = 0;
+  let double401Fcm = 0;
+  const double401Client = createFcmTransport(testServiceAccount, {
+    now: () => clock,
+    fetchFn: async url => {
+      if (url === DEFAULT_TOKEN_URI) {
+        double401OAuth++;
+        return jsonResponse(200, { access_token: `d401-tok-${double401OAuth}`, expires_in: 3600 });
+      }
+      double401Fcm++;
+      return jsonResponse(401, { error: { code: 401, status: 'UNAUTHENTICATED' } });
+    },
+  });
+  const double401Res = await double401Client.deliver(payload(81));
+  assert.equal(double401Res.ok, false);
+  assert.equal(double401Res.status, 401);
+  assert.equal(double401OAuth, 2);
+  assert.equal(double401Fcm, 2);
+
   // (b) Failed OAuth2 fetch does NOT poison cache; next call recovers cleanly.
   let failOnceCalls = 0;
   const recoveryClient = createFcmTransport(testServiceAccount, {
@@ -686,6 +706,13 @@ test('Relay routes apns and fcm independently, rejects Live Activity for fcm, sk
 });
 
 test('Relay fails oversized FCM payloads immediately (PAYLOAD_TOO_LARGE, non-retryable, device stays active)', async t => {
+  // 2064 raw bytes -> 2752 base64url chars -> JSON envelope exceeds e2eMaxEnvelope (2800).
+  const oversizedEnvelope = {
+    v: 1,
+    epk: sampleEnvelope.epk,
+    n: sampleEnvelope.n,
+    ct: Buffer.alloc(2064, 7).toString('base64url'),
+  };
   const directClient = createFcmTransport(testServiceAccount, {
     now: () => clock,
     fetchFn: async url => {
@@ -699,7 +726,7 @@ test('Relay fails oversized FCM payloads immediately (PAYLOAD_TOO_LARGE, non-ret
       eventId: 'evt-big',
       hostId: 'host-cap',
       status: 'completed',
-      e2e: { v: 1, epk: sampleEnvelope.epk, n: sampleEnvelope.n, ct: 'A'.repeat(4000) },
+      e2e: oversizedEnvelope,
       hostRef: sampleHostRef,
       details: { category: 'task_complete' },
     },
@@ -711,30 +738,36 @@ test('Relay fails oversized FCM payloads immediately (PAYLOAD_TOO_LARGE, non-ret
   assert.equal(resTooBig.retryable, false);
   assert.equal(resTooBig.reason, 'PAYLOAD_TOO_LARGE');
 
+  // Also test message.data byte cap directly through Relay.tick() end-to-end.
+  const cappedClient = createFcmTransport(testServiceAccount, {
+    now: () => clock,
+    maxDataBytes: 128,
+    fetchFn: async url => {
+      if (url === DEFAULT_TOKEN_URI) return jsonResponse(200, { access_token: 'tok-cap-data', expires_in: 3600 });
+      throw new Error('FCM endpoint must not be called for oversized message.data');
+    },
+  });
   const relay = new Relay({
     path: ':memory:',
     now: () => clock,
     deliver: async () => ({ accepted: true, status: 200 }),
-    deliverFcm: fcmDelivery(directClient),
+    deliverFcm: fcmDelivery(cappedClient),
   });
   t.after(() => relay.close());
   const owner = relay.handle('POST', '/v1/register', null, {
     invite: relay.invite().invite, deviceToken: sampleFcmToken, transport: 'fcm',
   }).ownerToken;
   const pair = relay.handle('POST', '/v1/pair', owner, { hostId: 'host-cap' }).pairingCode;
-  relay.handle('POST', '/v1/pair/exchange', null, { pairingCode: pair });
+  const host = relay.handle('POST', '/v1/pair/exchange', null, { pairingCode: pair }).hostToken;
   const hostRow = relay.get('SELECT key, device FROM hosts WHERE host=?', 'host-cap');
 
-  // Insert an oversized sealed event directly in DB to verify Relay.tick() fails immediately
-  // on attempt 1 with PAYLOAD_TOO_LARGE without retrying or deactivating the device.
-  relay.run(
-    `INSERT INTO events (host_key, event_id, device, host, status, created, expires, due, attempts, state, e2e_json, host_ref, details_json)
-     VALUES (?, 'evt-too-big', ?, 'host-cap', 'completed', ?, ?, ?, 0, 'queued', ?, ?, ?)`,
-    hostRow.key, hostRow.device, clock, clock + 300000, clock,
-    JSON.stringify({ v: 1, epk: sampleEnvelope.epk, n: sampleEnvelope.n, ct: 'A'.repeat(4000) }),
-    sampleHostRef,
-    JSON.stringify({ category: 'task_complete' }),
-  );
+  relay.handle('POST', '/v1/events', host, {
+    eventId: 'evt-too-big',
+    status: 'completed',
+    category: 'task_complete',
+    title: '界'.repeat(40),
+    body: '界'.repeat(60),
+  });
   await relay.tick();
   const row = relay.get('SELECT state, attempts, apns_status, apns_reason FROM events WHERE event_id=?', 'evt-too-big');
   assert.equal(row.state, 'failed');

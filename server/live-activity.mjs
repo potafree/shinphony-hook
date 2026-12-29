@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { clipText, displayText } from './display-text.mjs';
 import { agents, activityCounts } from './agent-event.mjs';
 import { BUNDLES, DEFAULT_BUNDLE } from './apns-core.mjs';
+import { DEFAULT_TRANSPORT } from './fcm-core.mjs';
 const hash = value => createHash('sha256').update(value).digest('hex');
 // Live Activity pushes go to the device's app bundle with the ActivityKit suffix.
 const activityTopic = device => `${BUNDLES.includes(device.bundle) ? device.bundle : DEFAULT_BUNDLE}.push-type.liveactivity`;
@@ -266,17 +267,21 @@ export function maybeAutoStart(relay, device, host, now, trigger) {
 
 export function activityTicket(relay, auth) {
   if (typeof auth !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(auth)) fail(401, 'unauthorized');
-  const row = relay.get(`SELECT a.* FROM live_activities a JOIN devices d ON d.id=a.device
+  const row = relay.get(`SELECT a.*, d.transport AS device_transport FROM live_activities a JOIN devices d ON d.id=a.device
     JOIN hosts h ON h.device=a.device AND h.host=a.host
     WHERE a.registration_key=? AND a.expires>? AND d.active=1 AND h.active=1`, hash(auth), relay.now());
   if (!row) fail(401, 'unauthorized');
   return row;
 }
+const requireApns = transport => {
+  if ((transport || DEFAULT_TRANSPORT) !== 'apns') fail(400, 'unsupported_transport');
+};
 export function handleActivity(relay, method, path, auth, body) {
   if (path === '/v1/live-activity' && method === 'POST') {
     fields(body, ['hostId', 'activityId']);
     if (!id(body.hostId) || !id(body.activityId)) fail(400, 'invalid_activity');
     const device = relay.owner(auth);
+    requireApns(device.transport);
     if (!device.active || !relay.get('SELECT key FROM hosts WHERE device=? AND host=? AND active=1', device.id, body.hostId)) fail(409, 'host_not_paired');
     const token = randomBytes(32).toString('base64url');
     relay.run(`INSERT INTO live_activities (device,activity_id,host,registration_key,expires)
@@ -289,6 +294,7 @@ export function handleActivity(relay, method, path, auth, body) {
   if (path === '/v1/live-activity/auto' && method === 'PUT') {
     fields(body, ['hostId', 'enabled', 'hostName', 'startToken', 'prefix', 'activityShown']);
     const device = relay.owner(auth);
+    requireApns(device.transport);
     if (!device.active) fail(409, 'device_inactive');
     if (body.activityShown !== undefined && body.activityShown !== false) fail(400, 'invalid_auto');
     if (body.startToken !== undefined) {
@@ -325,6 +331,7 @@ export function handleActivity(relay, method, path, auth, body) {
   if (path === '/v1/live-activity/token' && method === 'PUT') {
     fields(body, ['activityId', 'pushToken']);
     const row = activityTicket(relay, auth);
+    requireApns(row.device_transport);
     // A pushed start learns its system-assigned ID only on the device.
     const started = row.activity_id.startsWith(PENDING);
     if (!started && row.activity_id !== body.activityId) fail(409, 'activity_changed');
@@ -346,12 +353,15 @@ export function handleActivity(relay, method, path, auth, body) {
     // The activity's own ticket may end it too: the app reports a dismissed
     // activity without the owner credential, so auto-start can show it again.
     const scoped = typeof auth === 'string' && /^[A-Za-z0-9_-]{43}$/.test(auth) &&
-      relay.get('SELECT device FROM live_activities WHERE registration_key=? AND activity_id=?', hash(auth), body.activityId);
+      relay.get(`SELECT a.device, d.transport AS device_transport FROM live_activities a
+        JOIN devices d ON d.id=a.device WHERE a.registration_key=? AND a.activity_id=?`, hash(auth), body.activityId);
     if (scoped) {
+      requireApns(scoped.device_transport);
       relay.run('DELETE FROM live_activities WHERE device=? AND activity_id=?', scoped.device, body.activityId);
       return { ok: true };
     }
     const device = relay.owner(auth);
+    requireApns(device.transport);
     relay.run('DELETE FROM live_activities WHERE device=? AND activity_id=?', device.id, body.activityId);
     return { ok: true };
   }

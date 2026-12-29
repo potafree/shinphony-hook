@@ -251,12 +251,18 @@ export const withPro = Base => class ProRelay extends Base {
     }
     // Cleanup is never gated on Pro or Apple availability.
     if (path === '/v1/live-activity' && method === 'POST') {
-      await this.authorize(this.owner(auth).id);
+      const device = this.owner(auth);
+      if ((device.transport || DEFAULT_TRANSPORT) !== 'apns') deny('unsupported_transport', 400);
+      await this.authorize(device.id);
     } else if (path === '/v1/live-activity/auto' && method === 'PUT' && (body.enabled === true || body.startToken !== undefined)) {
+      const device = this.owner(auth);
+      if ((device.transport || DEFAULT_TRANSPORT) !== 'apns') deny('unsupported_transport', 400);
       // Turning auto-start off stays available without Pro.
-      await this.authorize(this.owner(auth).id);
+      await this.authorize(device.id);
     } else if (path === '/v1/live-activity/token' && method === 'PUT') {
-      await this.authorize(activityTicket(this, auth).device);
+      const ticket = activityTicket(this, auth);
+      if ((ticket.device_transport || DEFAULT_TRANSPORT) !== 'apns') deny('unsupported_transport', 400);
+      await this.authorize(ticket.device);
       // handleActivity revalidates the scoped ticket after the Apple await.
     }
     if (path === '/v1/hosts/revoke' && method === 'POST') return super.handle(method, path, auth, body);
