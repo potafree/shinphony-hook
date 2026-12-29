@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { rateLimitError } from './rate-limit.mjs';
 import { createSshPairingTable, handleSshPairing } from './ssh-pairing.mjs';
 import { BUNDLES, DEFAULT_BUNDLE, notificationRequest, providerToken } from './apns-core.mjs';
+import { TRANSPORTS, DEFAULT_TRANSPORT, validFcmToken, createFcmClient, fcmAssertionJwt } from './fcm-core.mjs';
 import { taskContext } from './task-context.mjs';
 import { agentDetails, detailFields, e2ePayload, activityCounts } from './agent-event.mjs';
 import { AT_SKEW_MS, createActivityTable, handleActivity, liveActivityRequest, startActivityRequest, maybeAutoStart, recordSession, showOnActivity, aggregate, RUNNING_TTL, scheduleActivityUpdate, lastActivityContent, rememberActivityPush } from './live-activity.mjs';
@@ -38,12 +39,13 @@ export class Relay {
   // `log(event, fields)`: optional; reason codes only (auto-start decisions).
   // `spikeTopic`: whether the second app bundle (BUNDLES[1]) may register and
   // receive pushes. Off: its registrations are refused and nothing is sent.
-  constructor({ db, now = Date.now, deliver, environment = 'sandbox', log, spikeTopic = true,
+  constructor({ db, now = Date.now, deliver, deliverFcm, environment = 'sandbox', log, spikeTopic = true,
     freeDailyLimit = 50, freeHourlyLimit = 60, freeMinuteLimit = 10, freeInventoryMinIntervalMs = 60_000 }) {
     if (!['sandbox', 'production'].includes(environment)) throw new Error('Invalid environment');
     if (!db) throw new Error('Database adapter required');
     this.now = now;
     this.deliver = deliver;
+    this.deliverFcm = deliverFcm;
     this.log = log;
     this.environment = environment;
     this.spikeTopic = spikeTopic !== false;
@@ -81,8 +83,13 @@ export class Relay {
     }
     this.db.exec("CREATE INDEX IF NOT EXISTS events_live_pending ON events(device,host) WHERE state='queued' AND live_only=3");
     // The app bundle (APNs topic) per device. Rows from before keep the default.
-    if (!this.db.columns('devices').includes('bundle')) {
+    const deviceColumns = this.db.columns('devices');
+    if (!deviceColumns.includes('bundle')) {
       this.db.exec(`ALTER TABLE devices ADD COLUMN bundle TEXT NOT NULL DEFAULT '${DEFAULT_BUNDLE}'`);
+    }
+    // Push transport per device ('apns' or 'fcm'). Existing iOS rows default to 'apns'.
+    if (!deviceColumns.includes('transport')) {
+      this.db.exec(`ALTER TABLE devices ADD COLUMN transport TEXT NOT NULL DEFAULT '${DEFAULT_TRANSPORT}'`);
     }
     this.lastClean = -Infinity;
     this.lastFreeUsageCleanDay = -Infinity;
@@ -98,6 +105,11 @@ export class Relay {
     return value;
   }
   bundleEnabled(bundle) { return bundle === DEFAULT_BUNDLE || (bundle === BUNDLES[1] && this.spikeTopic); }
+  transport(value) {
+    if (value === undefined) return DEFAULT_TRANSPORT;
+    if (!TRANSPORTS.includes(value)) fail(400, 'invalid_transport', 'fields.transport');
+    return value;
+  }
   get(sql, ...args) { return this.db.prepare(sql).get(...args); }
   run(sql, ...args) { return this.db.prepare(sql).run(...args); }
   clean(force = false) {
@@ -218,16 +230,24 @@ export class Relay {
     }
     if (path === '/v1/inventory') return this.inventory(method, auth, body);
     if (method === 'POST' && path === '/v1/register') {
-      fields(body, ['invite', 'deviceToken', 'ownerToken', 'bundle']);
-      if (!validToken(body.deviceToken) || typeof body.invite !== 'string' || body.invite.length !== 43) fail(400, 'invalid_registration');
+      fields(body, ['invite', 'deviceToken', 'ownerToken', 'bundle', 'transport']);
+      const transport = this.transport(body.transport);
+      if (transport === 'fcm') {
+        if (!validFcmToken(body.deviceToken)) fail(400, 'invalid_token', 'fields.deviceToken');
+        if (typeof body.invite !== 'string' || body.invite.length !== 43) fail(400, 'invalid_registration');
+      } else {
+        if (!validToken(body.deviceToken) || typeof body.invite !== 'string' || body.invite.length !== 43) fail(400, 'invalid_registration');
+      }
       if (body.ownerToken !== undefined && (typeof body.ownerToken !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(body.ownerToken))) fail(400, 'invalid_registration');
       const bundle = this.bundle(body.bundle);
       // New clients persist a CSPRNG owner credential before the first request.
       // Retry can recover a committed registration without consuming another invite.
       if (body.ownerToken) {
-        const existing = this.get('SELECT token, bundle FROM devices WHERE owner=?', hash(body.ownerToken));
+        const existing = this.get('SELECT token, bundle, transport FROM devices WHERE owner=?', hash(body.ownerToken));
         if (existing) {
-          if (existing.token !== body.deviceToken || existing.bundle !== bundle) fail(409, 'registration_conflict');
+          if (existing.token !== body.deviceToken || existing.bundle !== bundle || (existing.transport || DEFAULT_TRANSPORT) !== transport) {
+            fail(409, 'registration_conflict');
+          }
           return { ownerToken: body.ownerToken, environment: this.environment };
         }
       }
@@ -236,14 +256,20 @@ export class Relay {
       const ownerToken = body.ownerToken ?? secret(), id = secret();
       this.db.transaction(() => {
         if (!this.run('DELETE FROM invites WHERE key=?', hash(body.invite)).changes) fail(401, 'invalid_invite');
-        this.run('INSERT INTO devices (id, owner, token, active, environment, bundle) VALUES (?, ?, ?, 1, ?, ?)', id, hash(ownerToken), body.deviceToken, this.environment, bundle);
+        this.run('INSERT INTO devices (id, owner, token, active, environment, bundle, transport) VALUES (?, ?, ?, 1, ?, ?, ?)', id, hash(ownerToken), body.deviceToken, this.environment, bundle, transport);
       });
       return { ownerToken, environment: this.environment };
     }
     if (path === '/v1/device' && method === 'PUT') {
       const device = this.owner(auth);
-      fields(body, ['deviceToken', 'bundle']);
-      if (!validToken(body.deviceToken)) fail(400, 'invalid_device_token');
+      fields(body, ['deviceToken', 'bundle', 'transport']);
+      const storedTransport = device.transport || DEFAULT_TRANSPORT;
+      if (body.transport !== undefined && this.transport(body.transport) !== storedTransport) fail(409, 'registration_conflict');
+      if (storedTransport === 'fcm') {
+        if (!validFcmToken(body.deviceToken)) fail(400, 'invalid_token', 'fields.deviceToken');
+      } else if (!validToken(body.deviceToken)) {
+        fail(400, 'invalid_device_token');
+      }
       // A refresh keeps the stored bundle; naming another one is a conflict.
       if (body.bundle !== undefined && this.bundle(body.bundle) !== device.bundle) fail(409, 'registration_conflict');
       this.run('UPDATE devices SET token=?, active=1 WHERE id=?', body.deviceToken, device.id);
@@ -390,7 +416,7 @@ export class Relay {
         else {
           device = this.get('SELECT d.* FROM devices d JOIN hosts h ON d.id=h.device WHERE h.key=? AND h.active=1 AND d.active=1', event.host_key);
           if (!device) state = 'revoked';
-          else if (!this.bundleEnabled(device.bundle)) {
+          else if ((device.transport || DEFAULT_TRANSPORT) === 'apns' && !this.bundleEnabled(device.bundle)) {
             state = 'failed';
             reason = 'TopicDisabled';
           }
@@ -402,42 +428,59 @@ export class Relay {
         event = null;
       }
       if (!event) return true;
+      const deviceTransport = device.transport || DEFAULT_TRANSPORT;
       // ActivityKit timestamps have second precision. Keep successive updates
       // ordered without inventing future timestamps or running an idle poll.
-      const previousActivity = this.get(`SELECT last_timestamp FROM live_activities
-        WHERE device=? AND host=? AND COALESCE(push_event_id,latest_event_id)=? AND expires>? AND token IS NOT NULL`,
-      device.id, event.host, event.event_id, this.now());
-      if (previousActivity?.last_timestamp >= Math.floor(this.now() / 1000)) {
-        this.run('UPDATE events SET due=? WHERE host_key=? AND event_id=?',
-          (previousActivity.last_timestamp + 1) * 1000, event.host_key, event.event_id);
-        return true;
+      if (deviceTransport === 'apns') {
+        const previousActivity = this.get(`SELECT last_timestamp FROM live_activities
+          WHERE device=? AND host=? AND COALESCE(push_event_id,latest_event_id)=? AND expires>? AND token IS NOT NULL`,
+        device.id, event.host, event.event_id, this.now());
+        if (previousActivity?.last_timestamp >= Math.floor(this.now() / 1000)) {
+          this.run('UPDATE events SET due=? WHERE host_key=? AND event_id=?',
+            (previousActivity.last_timestamp + 1) * 1000, event.host_key, event.event_id);
+          return true;
+        }
       }
-      // Persist before network; process restart waits instead of immediately flooding APNs.
+      // Persist before network; process restart waits instead of immediately flooding APNs/FCM.
       const attempts = event.attempts + 1;
       this.run('UPDATE events SET attempts=?, due=? WHERE host_key=? AND event_id=?', attempts, this.now() + 30000, event.host_key, event.event_id);
       let result;
-      const activity = () => {
-        const row = this.get(`SELECT * FROM live_activities
-          WHERE device=? AND host=? AND COALESCE(push_event_id,latest_event_id)=? AND expires>? AND token IS NOT NULL`,
-        device.id, event.host, event.event_id, this.now());
-        if (row) {
-          event.previousItems = lastActivityContent(row)?.items ?? [];
-          this.run('UPDATE live_activities SET last_timestamp=? WHERE device=? AND activity_id=?',
-            Math.floor(this.now() / 1000), device.id, row.activity_id);
+      if (deviceTransport === 'fcm') {
+        if (event.live_only) {
+          // Skip iOS-only APNs Live Activity events cleanly for FCM devices.
+          result = { ok: true, accepted: true, status: 200, permanent: false, retryable: false };
+        } else if (!this.deliverFcm) {
+          result = { ok: false, accepted: false, retryable: true, permanent: false, reason: 'fcm_not_configured' };
+        } else {
+          const counts = event.counts_json ? JSON.parse(event.counts_json) : undefined;
+          try { result = await this.deliverFcm({ device, event, counts }); }
+          catch { result = { retryable: true }; }
         }
-        return row;
-      };
-      const invalidateActivity = row => this.run('UPDATE live_activities SET token=NULL WHERE device=? AND activity_id=? AND token=?', device.id, row.activity_id, row.token);
-      event.aggregate = event.host_ref && event.live_lines !== 1 && event.counts_json ? undefined : aggregate(this, device.id, event.host, this.now());
-      const startTokenRejected = row => this.run('UPDATE devices SET start_token=NULL WHERE id=? AND start_token=?', row.id, row.start_token);
-      const activityPushed = (row, request) => rememberActivityPush(this, row, request);
-      try { result = await this.deliver({ device, event, activity, invalidateActivity, startTokenRejected, activityPushed }); }
-      catch { result = { retryable: true }; } // Timeout is ambiguous; delivery is not exactly-once.
-      if (result.invalidateDevice || result.reason === 'BadDeviceToken' || result.reason === 'DeviceTokenNotForTopic') {
-        // A token refresh while the APNs request was in flight must remain active.
+      } else {
+        const activity = () => {
+          const row = this.get(`SELECT * FROM live_activities
+            WHERE device=? AND host=? AND COALESCE(push_event_id,latest_event_id)=? AND expires>? AND token IS NOT NULL`,
+          device.id, event.host, event.event_id, this.now());
+          if (row) {
+            event.previousItems = lastActivityContent(row)?.items ?? [];
+            this.run('UPDATE live_activities SET last_timestamp=? WHERE device=? AND activity_id=?',
+              Math.floor(this.now() / 1000), device.id, row.activity_id);
+          }
+          return row;
+        };
+        const invalidateActivity = row => this.run('UPDATE live_activities SET token=NULL WHERE device=? AND activity_id=? AND token=?', device.id, row.activity_id, row.token);
+        event.aggregate = event.host_ref && event.live_lines !== 1 && event.counts_json ? undefined : aggregate(this, device.id, event.host, this.now());
+        const startTokenRejected = row => this.run('UPDATE devices SET start_token=NULL WHERE id=? AND start_token=?', row.id, row.start_token);
+        const activityPushed = (row, request) => rememberActivityPush(this, row, request);
+        try { result = await this.deliver({ device, event, activity, invalidateActivity, startTokenRejected, activityPushed }); }
+        catch { result = { retryable: true }; } // Timeout is ambiguous; delivery is not exactly-once.
+      }
+      if (result.invalidateDevice || result.permanent || result.reason === 'BadDeviceToken' || result.reason === 'DeviceTokenNotForTopic') {
+        // A token refresh while the push request was in flight must remain active.
         this.run('UPDATE devices SET active=0 WHERE id=? AND token=?', device.id, device.token);
       }
-      const state = result.accepted ? 'accepted' : result.retryable && attempts < 3 && this.now() < event.expires ? 'queued' : 'failed';
+      const accepted = Boolean(result.accepted ?? result.ok);
+      const state = accepted ? 'accepted' : result.retryable && attempts < 3 && this.now() < event.expires ? 'queued' : 'failed';
       if (event.live_only === 3 && state !== 'queued') {
         this.run('DELETE FROM events WHERE host_key=? AND event_id=? AND live_only=3', event.host_key, event.event_id);
         return true;
@@ -447,7 +490,7 @@ export class Relay {
       this.run(`UPDATE events SET state=?, due=?, apns_status=?, apns_reason=?${erase}
         WHERE host_key=? AND event_id=? AND state='queued'`, state,
         this.now() + 15000 * 2 ** attempts, Number.isInteger(result.status) ? result.status : null,
-        /^[A-Za-z]{1,80}$/.test(result.reason ?? '') ? result.reason : null, event.host_key, event.event_id);
+        /^[A-Za-z0-9_]{1,80}$/.test(result.reason ?? '') ? result.reason : null, event.host_key, event.event_id);
       return true;
     } finally { this.busy = false; }
   }
@@ -528,6 +571,35 @@ export function apnsDelivery(config, send, now = Date.now, token = providerToken
     request.headers['apns-collapse-id'] = details?.session && details.category === 'task_complete'
       ? hash(`${event.host_key}:${details.session}:turn`) : hash(`${event.host_key}:${event.event_id}`);
     return send(request);
+  };
+}
+
+export function fcmDelivery(serviceAccountOrClient, {
+  fetchFn = fetch,
+  now = Date.now,
+  signAssertion = fcmAssertionJwt,
+  refreshBufferMs = 300_000,
+  timeoutMs = 10_000,
+} = {}) {
+  const client = typeof serviceAccountOrClient?.deliver === 'function'
+    ? serviceAccountOrClient
+    : createFcmClient({ serviceAccount: serviceAccountOrClient, signAssertion, fetchFn, now, refreshBufferMs, timeoutMs });
+  return async ({ device, event, counts }) => {
+    if (event.live_only) return { ok: true, accepted: true, status: 200, permanent: false, retryable: false };
+    const resolvedCounts = counts ?? (event.counts_json ? JSON.parse(event.counts_json) : undefined);
+    return client.deliver({
+      deviceToken: device.token,
+      counts: resolvedCounts,
+      event: {
+        status: event.status,
+        eventId: event.event_id,
+        hostId: event.host,
+        expires: event.expires,
+        context: event.context_json ? JSON.parse(event.context_json) : undefined,
+        details: event.details_json ? JSON.parse(event.details_json) : undefined,
+        ...sealedFields(event),
+      },
+    });
   };
 }
 
